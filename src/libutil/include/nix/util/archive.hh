@@ -8,6 +8,16 @@
 namespace nix {
 
 /**
+ * Maximum directory nesting depth for `dumpPath()`/`parseDump()`.
+ * Bounds stack usage so deep trees cannot overflow the (possibly
+ * coroutine) stack these run on.
+ *
+ * Other code writing out file system objects can use this too, so that
+ * whatever it writes can also be dumped as a NAR.
+ */
+constexpr size_t narMaxDepth = 64;
+
+/**
  * dumpPath creates a Nix archive of the specified path.
  *
  * @param path the file system data to dump. Dumping is recursive so if
@@ -69,9 +79,17 @@ time_t dumpPathAndGetMtime(const std::filesystem::path & path, Sink & sink, Path
  */
 void dumpString(std::string_view s, Sink & sink);
 
+/**
+ * Parse a NAR, using the `use-case-hack` setting.
+ */
 void parseDump(FileSystemObjectSink & sink, Source & source);
 
-void restorePath(const std::filesystem::path & path, Source & source, bool startFsync = false);
+/**
+ * Like the other `parseDump`, but saying whether to apply the case hack
+ * to names that collide when case is ignored, rather than using the
+ * `use-case-hack` setting.
+ */
+void parseDump(FileSystemObjectSink & sink, Source & source, bool useCaseHack);
 
 /**
  * Read a NAR from 'source' and write it to 'sink'.

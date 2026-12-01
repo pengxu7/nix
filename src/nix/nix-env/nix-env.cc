@@ -118,7 +118,7 @@ static bool parseInstallSourceOptions(Globals & globals, Strings::iterator & i, 
 static bool isNixExpr(const SourcePath & path, struct SourceAccessor::Stat & st)
 {
     return st.type == SourceAccessor::tRegular
-           || (st.type == SourceAccessor::tDirectory && (path / "default.nix").resolveSymlinks().pathExists());
+           || (st.type == SourceAccessor::tDirectory && (path / "default.nix"_filename).resolveSymlinks().pathExists());
 }
 
 static constexpr size_t maxAttrs = 1024;
@@ -127,7 +127,7 @@ static void getAllExprs(EvalState & state, const SourcePath & path, StringSet & 
 {
     StringSet namesSorted;
     for (auto & [name, _] : path.resolveSymlinks().readDirectory())
-        namesSorted.insert(name);
+        namesSorted.insert(name.str());
 
     for (auto & i : namesSorted) {
         /* Ignore the manifest.nix used by profiles.  This is
@@ -136,7 +136,8 @@ static void getAllExprs(EvalState & state, const SourcePath & path, StringSet & 
         if (i == "manifest.nix")
             continue;
 
-        auto path2 = (path / i).resolveSymlinks();
+        /* `i` came from `readDirectory`, so it is a valid file name. */
+        auto path2 = (path / FilenameView::fromStringUnchecked(i)).resolveSymlinks();
 
         SourceAccessor::Stat st;
         try {
@@ -343,6 +344,14 @@ std::vector<Match> pickNewestOnly(EvalState & state, std::vector<Match> matches)
 
 } // end namespace
 
+static DrvNames drvNamesFromArgs(const Strings & opArgs)
+{
+    DrvNames result;
+    for (auto & i : opArgs)
+        result.emplace_back(i);
+    return result;
+}
+
 static PackageInfos
 filterBySelector(EvalState & state, const PackageInfos & allElems, const Strings & args, bool newestOnly)
 {
@@ -383,7 +392,8 @@ filterBySelector(EvalState & state, const PackageInfos & allElems, const Strings
                 for (const auto & drvName : prefixHits) {
                     suggestionMessage += fmt("\n%s", drvName);
                 }
-                throw Error("selector '%1%' matches no derivations" + suggestionMessage, selector.fullName);
+                throw Error(
+                    "selector '%1%' matches no derivations%2%", selector.fullName, Uncolored(suggestionMessage));
             }
         }
     }
@@ -1077,7 +1087,7 @@ static void opQuery(Globals & globals, Strings opFlags, Strings opArgs)
         return;
     }
 
-    bool tty = isTTY();
+    bool tty = shouldANSI(StandardOutputStream::Stdout);
     RunPager pager;
 
     Table table;
@@ -1330,9 +1340,6 @@ static void opListGenerations(Globals & globals, Strings opFlags, Strings opArgs
         throw UsageError("unknown flag '%1%'", opFlags.front());
     if (opArgs.size() != 0)
         throw UsageError("no arguments expected");
-
-    PathLocks lock;
-    lockProfile(lock, globals.profile);
 
     auto [gens, curGen] = findGenerations(globals.profile);
 

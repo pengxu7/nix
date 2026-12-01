@@ -4,7 +4,7 @@
   mkMesonLibrary,
 
   bison,
-  flex,
+  re2c,
   cmake, # for resolving toml11 dep
 
   nix-util,
@@ -13,6 +13,7 @@
   boost,
   boehmgc,
   nlohmann_json,
+  sqlite,
   toml11,
   libcpuid,
 
@@ -52,18 +53,19 @@ mkMesonLibrary (finalAttrs: {
     ./include/nix/expr/meson.build
     (fileset.fileFilter (file: file.hasExt "cc") ./.)
     (fileset.fileFilter (file: file.hasExt "hh") ./.)
-    ./lexer.l
-    ./parser.y
+    ./parser/meson.build
+    ./parser/parser.y
     (fileset.difference (fileset.fileFilter (file: file.hasExt "nix") ./.) ./package.nix)
   ];
 
   nativeBuildInputs = [
     bison
-    flex
+    re2c
     cmake
   ];
 
   buildInputs = [
+    sqlite
     toml11
   ]
   ++ lib.optional stdenv.hostPlatform.isx86_64 libcpuid;

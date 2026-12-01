@@ -1,5 +1,6 @@
 #include "nix/util/configuration.hh"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -326,10 +327,38 @@ TEST(Config, applyConfigInvalidThrows)
     ASSERT_THROW(config.applyConfig("value "), UsageError);
 }
 
+TEST(Config, applyConfigIncludeWithTwoPathsThrows)
+{
+    Config config;
+    ASSERT_THAT(
+        [&] { config.applyConfig("include a b", "/etc/nix/nix.conf"); },
+        ::testing::ThrowsMessage<UsageError>(::testing::Eq(
+            ANSI_RED "error:" ANSI_NORMAL " syntax error in configuration line '" ANSI_WARNING "include a b" ANSI_NORMAL
+                     "' in " ANSI_WARNING "\"/etc/nix/nix.conf\"" ANSI_NORMAL)));
+}
+
 TEST(Config, toKeyValue)
 {
     Config config;
     Setting<std::string> foo{&config, "default", "name-of-the-setting", "description", {"alias-of-the-setting"}};
+    ASSERT_EQ(config.toKeyValue(), "name-of-the-setting = default\n");
+}
+
+TEST(Config, toKeyValueOmitsDeprecatedSettings)
+{
+    struct DeprecatedSetting : Setting<std::string>
+    {
+        using Setting<std::string>::Setting;
+
+        bool excludedFromFullSerialisation() const override
+        {
+            return true;
+        }
+    };
+
+    Config config;
+    Setting<std::string> foo{&config, "default", "name-of-the-setting", "description"};
+    DeprecatedSetting bar{&config, "default", "deprecated-name-of-the-setting", "description"};
     ASSERT_EQ(config.toKeyValue(), "name-of-the-setting = default\n");
 }
 

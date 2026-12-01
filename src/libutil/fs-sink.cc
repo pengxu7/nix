@@ -1,6 +1,7 @@
 #include <fcntl.h>
 
 #include "nix/util/error.hh"
+#include "nix/util/system-error.hh"
 #include "nix/util/config-global.hh"
 #include "nix/util/file-system-at.hh"
 #include "nix/util/fs-sink.hh"
@@ -16,40 +17,42 @@ namespace nix {
 
 void FileSystemObjectSink::anchor() {}
 
-void ExtendedFileSystemObjectSink::anchor() {}
-
 void NullFileSystemObjectSink::anchor() {}
 
 void RegularFileSink::anchor() {}
 
 void RestoreSink::anchor() {}
 
-void CreateRegularFileSink::anchor() {}
+void FileSystemObjectSink::OnRegularFile::anchor() {}
 
-void copyRecursive(SourceAccessor & accessor, const CanonPath & from, FileSystemObjectSink & sink, const CanonPath & to)
+void FileSystemObjectSink::OnDirectory::anchor() {}
+
+void RestoreSinkHooks::anchor() {}
+
+void copyRecursive(SourceAccessor & accessor, const CanonPath & from, FileSystemObjectSink & sink)
 {
     auto stat = accessor.lstat(from);
 
     switch (stat.type) {
     case SourceAccessor::tSymlink: {
-        sink.createSymlink(to, accessor.readLink(from));
+        sink.createSymlink(accessor.readLink(from));
         break;
     }
 
     case SourceAccessor::tRegular: {
-        sink.createRegularFile(to, [&](CreateRegularFileSink & crf) {
-            if (stat.isExecutable)
-                crf.isExecutable();
+        sink.createRegularFile(stat.isExecutable, [&](FileSystemObjectSink::OnRegularFile & crf) {
             accessor.readFile(from, crf, [&](uint64_t size) { crf.preallocateContents(size); });
         });
         break;
     }
 
     case SourceAccessor::tDirectory: {
-        sink.createDirectory(to, [&](FileSystemObjectSink & dirSink, const CanonPath & relDirPathTo) {
+        sink.createDirectory([&](FileSystemObjectSink::OnDirectory & dirSink) {
             accessor.readDirectory(from, [&](SourceAccessor & subdirAccessor, const CanonPath & relDirPathFrom) {
                 for (auto & [name, _] : subdirAccessor.readDirectory(relDirPathFrom)) {
-                    copyRecursive(subdirAccessor, relDirPathFrom / name, dirSink, relDirPathTo / name);
+                    dirSink.createChild(name, [&](FileSystemObjectSink & childSink) {
+                        copyRecursive(subdirAccessor, relDirPathFrom / name, childSink);
+                    });
                 }
             });
         });
@@ -80,127 +83,82 @@ static GlobalConfig::Register r1(&restoreSinkSettings);
 
 } // namespace
 
-static std::filesystem::path append(const std::filesystem::path & src, const CanonPath & path)
+RestoreSink RestoreSink::forPath(const std::filesystem::path & dstPath_, bool startFsync, RestoreSinkHooks * hooks)
 {
-    auto dst = src;
-    if (!path.rel().empty())
-        dst /= path.rel();
-    return dst;
-}
-
-#ifndef _WIN32
-/**
- * Return a descriptor and single-component name suitable for
- * `*at` operations. The returned `CanonPath` is always a pure
- * name (no slashes). The `Descriptor` is the fd to use. The
- * `AutoCloseFD` keeps it alive when it was opened temporarily
- * (for multi-component paths); otherwise it is empty and the
- * `Descriptor` borrows from `dirFd`. When `dirFd` is not set,
- * temporarily opens the parent of `dstPath`.
- */
-static std::tuple<AutoCloseFD, Descriptor, CanonPath>
-getParentFdAndName(Descriptor dirFd, const std::filesystem::path & dstPath, const CanonPath & path)
-{
-    if (dirFd != INVALID_DESCRIPTOR) {
-        /* dirFd is the root of the restore tree, which means we already created
-           a root directory, which means that path must be relative (i.e. not
-           root) within it. */
-        assert(!path.isRoot());
-        auto parent = path.parent();
-        if (parent->isRoot())
-            return {AutoCloseFD{}, dirFd, CanonPath::fromFilename(*path.baseName())};
-        auto parentFd = openFileEnsureBeneathNoSymlinks(dirFd, *parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-        if (!parentFd)
-            throw SysError("opening parent directory of %s", PathFmt(append(dstPath, path)));
-        auto fd = parentFd.get();
-        return {std::move(parentFd), fd, CanonPath::fromFilename(*path.baseName())};
-    }
-
-    /* Without dirFd, we're creating the root entry itself, so path
-       must be root. If it's not, someone forgot to create the root
-       directory first. */
-    auto p = append(dstPath, path);
-    if (!path.isRoot())
-        throw Error("cannot create non-root path %s without a root directory", PathFmt(p));
-    if (p.empty())
+    if (dstPath_.empty())
         throw Error("restore destination path is empty");
-    auto filename = p.filename();
-    if (filename == "." || filename == "..")
-        throw Error(
-            "restore destination '%s' ends in '%s', which is not a valid filename", p.native(), filename.native());
-    auto parentPath = p.parent_path();
+    /* As with POSIX, a trailing separator (e.g. `out/`) means the
+       destination must be a directory. */
+    bool mustBeDirectory = !dstPath_.has_filename() && dstPath_.has_relative_path();
+    /* Note the parent_path() here just removes a trailing slash. */
+    auto dstPath = mustBeDirectory ? dstPath_.parent_path() : dstPath_;
+    auto name = [&] {
+        try {
+            return OsFilename::fromPathThrowing(dstPath.filename());
+        } catch (Error & e) {
+            e.addTrace({}, "while checking restore destination %s", PathFmt(dstPath));
+            throw;
+        }
+    }();
+    auto parentPath = dstPath.parent_path();
     /* Relative path with no directory component (e.g. "out") —
        the parent is the current working directory. Open it so we
        hold a stable reference in case something else in the process
        changes the working directory mid-unpack. */
     if (parentPath.empty())
         parentPath = ".";
-    AutoCloseFD parentFd{::open(parentPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (!parentFd)
-        throw SysError("opening parent directory of %s", PathFmt(p));
-    auto fd = parentFd.get();
-    return {std::move(parentFd), fd, CanonPath::fromFilename(p.filename().native())};
-}
-#endif
-
-void RestoreSink::createDirectory(const CanonPath & path, DirectoryCreatedCallback callback)
-{
-    if (path.isRoot()) {
-        createDirectory(path);
-        callback(*this, path);
-        return;
-    }
-
-    createDirectory(path);
-    assert(dirFd); // If that's not true the above call must have thrown an exception.
-
-    RestoreSink dirSink{startFsync};
-    dirSink.dstPath = append(dstPath, path);
-    dirSink.dirFd = openFileEnsureBeneathNoSymlinks(
-        dirFd.get(),
-        path,
-#ifdef _WIN32
-        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_DIRECTORY_FILE
-#else
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-        0
-#endif
-    );
-
-    if (!dirSink.dirFd)
-        throw SysError("opening directory %s", PathFmt(dirSink.dstPath));
-
-    callback(dirSink, CanonPath::root);
+    auto parentFd = valueOr(
+        openDirectory(parentPath, FinalSymlink::Follow),
+        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening parent directory of %s", PathFmt(dstPath)));
+    RestoreSink sink{parentFd.get(), std::move(name), startFsync, hooks};
+    sink.ownedParentDir = std::move(parentFd);
+    sink.mustBeDirectory = mustBeDirectory;
+    return sink;
 }
 
-void RestoreSink::createDirectory(const CanonPath & path)
+void RestoreSink::Directory::createChild(FilenameView name, ChildCreatedCallback callback)
 {
-#ifndef _WIN32
-    if (dirFd && path.isRoot())
-        /* Trying to create a directory that we already have a file descriptor for. */
-        throw Error("path %s already exists", PathFmt(append(dstPath, path)));
+    /* Checked, not asserted: a `Filename` may contain `\` or a drive
+       prefix, which on Windows is not a single filename. */
+    RestoreSink childSink{directory.get(), OsFilename::fromPathThrowing(name.str()), startFsync, hooks};
+    callback(childSink);
+}
 
-    auto [_parentFd, fd, name] = getParentFdAndName(dirFd.get(), dstPath, path);
+void RestoreSink::createDirectory(DirectoryCreatedCallback callback)
+{
+    auto result = createDirectoryAt(parentDir, name);
+    if (!result)
+        throw NativeSysError(
+            result.error(), "creating directory %s", PathFmt(descriptorToPath(parentDir) / name.path()));
 
-    if (::mkdirat(fd, name.rel_c_str(), 0777) == -1)
-        throw SysError("creating directory %s", PathFmt(append(dstPath, path)));
+    /* Creating it may have opened it too; see `createDirectoryAt`. */
+    auto dirFd = std::move(result.value());
 
     if (!dirFd) {
-        /* Open directory for further *at operations relative to the sink root
-           directory. */
-        dirFd = openFileEnsureBeneathNoSymlinks(fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-        if (!dirFd)
-            throw SysError("opening directory %s", PathFmt(append(dstPath, path)));
-    }
+        /* Unfortunately not atomic with creating it; see `createDirectoryAt`. */
+        dirFd = valueOr(
+            openFileEnsureBeneathNoSymlinks(
+                parentDir,
+                OsCanonPath{name},
+#ifdef _WIN32
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_DIRECTORY_FILE
 #else
-    auto p = append(dstPath, path);
-    if (!std::filesystem::create_directory(p))
-        throw Error("path '%s' already exists", p.string());
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                0
 #endif
-};
+                ),
+            NIX_THROW_NATIVE_SYS_ERROR_HANDLER(
+                "opening directory %s", PathFmt(descriptorToPath(parentDir) / name.path())));
+    }
 
-struct RestoreRegularFile : CreateRegularFileSink, FdSink
+    Directory dir{std::move(dirFd), startFsync, hooks};
+    callback(dir);
+    if (hooks)
+        hooks->directoryDone(dir.directory.get());
+}
+
+struct RestoreRegularFile : FileSystemObjectSink::OnRegularFile, FdSink
 {
     AutoCloseFD fd;
     bool startFsync = false;
@@ -210,6 +168,7 @@ struct RestoreRegularFile : CreateRegularFileSink, FdSink
         , fd(std::move(fd_))
         , startFsync(startFSync_)
     {
+        isRegularFile = true; /* Hint for copying contents via CoW copy_file_range. */
     }
 
     void anchor() override;
@@ -234,50 +193,45 @@ struct RestoreRegularFile : CreateRegularFileSink, FdSink
             fd.startFsync();
     }
 
-    void isExecutable() override;
     void preallocateContents(uint64_t size) override;
 };
 
 void RestoreRegularFile::anchor() {}
 
-void RestoreSink::createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func)
+void RestoreSink::createRegularFile(bool isExecutable, RegularFileCreatedCallback func)
 {
-    auto crf = RestoreRegularFile(
-        startFsync,
+    if (mustBeDirectory)
+        throw SysError(EISDIR, "creating file %s", PathFmt(descriptorToPath(parentDir) / name.path()));
+    auto fileFd = valueOr(
+        openFileEnsureBeneathNoSymlinks(
+            parentDir,
+            OsCanonPath{name},
 #ifdef _WIN32
-        CreateFileW(
-            append(dstPath, path).c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            NULL)
+            FILE_WRITE_DATA | SYNCHRONIZE,
+            0,
+            FILE_CREATE
 #else
-        [&]() {
             /* O_EXCL together with O_CREAT ensures symbolic links in the last
                component are not followed. */
-            constexpr int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
-            auto [_parentFd, fd, name] = getParentFdAndName(dirFd.get(), dstPath, path);
-            return openFileEnsureBeneathNoSymlinks(fd, name, flags, 0666);
-        }()
+            O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+            0666
 #endif
-    );
-    if (!crf.fd)
-        throw NativeSysError("creating file %1%", PathFmt(append(dstPath, path)));
+            ),
+        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("creating file %s", PathFmt(descriptorToPath(parentDir) / name.path())));
+    auto crf = RestoreRegularFile(startFsync, std::move(fileFd));
     func(crf);
     crf.flush();
-}
-
-void RestoreRegularFile::isExecutable()
-{
     // Windows doesn't have a notion of executable file permissions we
     // care about here, right?
 #ifndef _WIN32
-    auto st = nix::fstat(fd.get());
-    if (fchmod(fd.get(), st.st_mode | (S_IXUSR | S_IXGRP | S_IXOTH)) == -1)
-        throw SysError("fchmod");
+    if (isExecutable) {
+        auto st = nix::fstat(crf.fd.get());
+        if (fchmod(crf.fd.get(), st.st_mode | (S_IXUSR | S_IXGRP | S_IXOTH)) == -1)
+            throw SysError("fchmod");
+    }
 #endif
+    if (hooks)
+        hooks->regularFileCreated(crf.fd.get(), isExecutable);
 }
 
 void RestoreRegularFile::preallocateContents(uint64_t len)
@@ -290,31 +244,38 @@ void RestoreRegularFile::preallocateContents(uint64_t len)
         if (len > std::numeric_limits<off_t>::max())
             throw Error("cannot preallocate contents for a file because it's too large");
 
-        errno = posix_fallocate(fd.get(), 0, len);
+        int err = posix_fallocate(fd.get(), 0, len);
         /* Note that EINVAL may indicate that the underlying
            filesystem doesn't support preallocation (e.g. on
            OpenSolaris).  Since preallocation is just an
            optimisation, ignore it. */
-        if (errno && errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS)
-            throw SysError("preallocating file of %1% bytes", len);
+        if (err && err != EINVAL && err != EOPNOTSUPP && err != ENOSYS)
+            throw SysError(err, "preallocating file of %1% bytes", len);
     }
 #endif
 }
 
-void RestoreSink::createSymlink(const CanonPath & path, const std::string & target)
+void RestoreSink::createSymlink(const std::string & target)
 {
-#ifndef _WIN32
-    auto [_parentFd, fd, name] = getParentFdAndName(dirFd.get(), dstPath, path);
-    if (::symlinkat(requireCString(target), fd, name.rel_c_str()) == -1)
-        throw SysError("creating symlink from %1% -> '%2%'", PathFmt(append(dstPath, path)), target);
+    if (mustBeDirectory)
+        throw SysError(EISDIR, "creating symlink %s", PathFmt(descriptorToPath(parentDir) / name.path()));
+    createUnknownSymlinkAt(
+        parentDir,
+        OsCanonPath{name},
+#ifdef _WIN32
+        string_to_os_string(target)
 #else
-    nix::createSymlink(target, append(dstPath, path).string());
+        /* `OsString` is `std::string`, so no need to copy. */
+        target
 #endif
+    );
+    if (hooks)
+        hooks->symlinkCreated(parentDir, name);
 }
 
-void RegularFileSink::createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func)
+void RegularFileSink::createRegularFile(bool isExecutable, RegularFileCreatedCallback func)
 {
-    struct CRF : CreateRegularFileSink
+    struct CRF : OnRegularFile
     {
         RegularFileSink & back;
 
@@ -327,20 +288,38 @@ void RegularFileSink::createRegularFile(const CanonPath & path, fun<void(CreateR
         {
             back.sink(data);
         }
-
-        void isExecutable() override {}
     } crf{*this};
 
     func(crf);
 }
 
-void NullFileSystemObjectSink::createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func)
+void NullFileSystemObjectSink::createDirectory(DirectoryCreatedCallback func)
 {
-    struct : CreateRegularFileSink
+    struct Dir : OnDirectory
+    {
+        NullFileSystemObjectSink & sink;
+
+        Dir(NullFileSystemObjectSink & sink)
+            : sink(sink)
+        {
+        }
+
+        /* The children get this very sink, so that a subclass's
+           overrides apply at every depth. */
+        void createChild(FilenameView, ChildCreatedCallback callback) override
+        {
+            callback(sink);
+        }
+    } dir{*this};
+
+    func(dir);
+}
+
+void NullFileSystemObjectSink::createRegularFile(bool isExecutable, RegularFileCreatedCallback func)
+{
+    struct : OnRegularFile
     {
         void operator()(std::string_view data) override {}
-
-        void isExecutable() override {}
     } crf;
 
     crf.skipContents = true;

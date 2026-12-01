@@ -11,7 +11,6 @@
 #include "nix/store/references.hh"
 #include "nix/util/callback.hh"
 #include "nix/util/topo-sort.hh"
-#include "nix/util/finally.hh"
 #include "nix/util/compression.hh"
 #include "nix/util/signals.hh"
 #include "nix/store/posix-fs-canonicalise.hh"
@@ -19,6 +18,7 @@
 #include "nix/store/keys.hh"
 #include "nix/util/users.hh"
 #include "nix/store/store-registration.hh"
+#include "nix/util/system-error.hh"
 
 #include <algorithm>
 #include <cstring>
@@ -192,7 +192,7 @@ LocalStore::LocalStore(ref<const Config> config)
         std::filesystem::path path = config->realStoreDir.get();
         std::filesystem::path root = path.root_path();
         while (path != root) {
-            if (std::filesystem::is_symlink(path))
+            if (isSymlink(path))
                 throw Error(
                     "the path %1% is a symlink; "
                     "this is not allowed for the Nix store and its parent directories",
@@ -426,14 +426,14 @@ void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & 
         if (config->ignoreGcDeleteFailure) {
             logWarning(
                 {.msg = HintFmt(
-                     isKnownPath ? "ignoring failure to remove store path %1%: %2%"
-                                 : "ignoring failure to remove garbage in store directory %1%: %2%",
+                     isKnownPath ? "ignoring failure to remove store path %1%: %2%"_fmt
+                                 : "ignoring failure to remove garbage in store directory %1%: %2%"_fmt,
                      PathFmt(path),
                      e.info().msg)});
         } else {
             e.addTrace(
                 {},
-                isKnownPath ? "While deleting store path %1%" : "While deleting garbage in store directory %1%",
+                isKnownPath ? "While deleting store path %1%"_fmt : "While deleting garbage in store directory %1%"_fmt,
                 PathFmt(path));
             throw;
         }
@@ -560,9 +560,13 @@ void LocalStore::openDB(State & state, bool create)
             SQLiteError::throw_(db, "querying journal mode");
         prevMode = std::string((const char *) sqlite3_column_text(stmt, 0));
     }
-    if (prevMode != mode
-        && sqlite3_exec(db, ("pragma main.journal_mode = " + mode + ";").c_str(), 0, 0, 0) != SQLITE_OK)
-        SQLiteError::throw_(db, "setting journal mode");
+    /* Switching a database to WAL mode needs an exclusive
+       lock, so retry like any other busy statement. */
+    if (prevMode != mode)
+        retrySQLite<void>([&]() {
+            if (sqlite3_exec(db, ("pragma main.journal_mode = " + mode + ";").c_str(), 0, 0, 0) != SQLITE_OK)
+                SQLiteError::throw_(db, "setting journal mode");
+        });
 
     if (mode == "wal") {
         /* persist the WAL files when the db connection is closed. This allows
@@ -669,13 +673,13 @@ void LocalStore::registerDrvOutput(const Realisation & info, CheckSigsFlag check
 {
     experimentalFeatureSettings.require(Xp::CaDerivations);
     if (checkSigs == NoCheckSigs || !realisationIsUntrusted(info))
-        registerDrvOutput(info);
+        registerDrvOutputUnchecked(info);
     else
         throw Error(
             "cannot register realisation '%s' because it lacks a signature by a trusted key", info.outPath.to_string());
 }
 
-void LocalStore::registerDrvOutput(const Realisation & info)
+void LocalStore::registerDrvOutputUnchecked(const Realisation & info)
 {
     experimentalFeatureSettings.require(Xp::CaDerivations);
     retrySQLite<void>([&]() {
@@ -762,17 +766,15 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
            derivations).  Note that if this throws an error, then the
            DB transaction is rolled back, so the path validity
            registration above is undone. */
-        parsedDrv.checkInvariants(*this, info.path);
+        checkInvariants(parsedDrv, *this, info.path);
 
-        for (auto & i : parsedDrv.outputsAndOptPaths(*this)) {
+        for (auto & i : outputsAndOptPaths(parsedDrv, *this)) {
             /* Floating CA derivations have indeterminate output paths until
                they are built, so don't register anything in that case */
             if (i.second.second)
                 cacheDrvOutputMapping(state, id, i.first, *i.second.second);
         }
     }
-
-    pathInfoCache->lock()->upsert(info.path, PathInfoCacheValue{.value = std::make_shared<const ValidPathInfo>(info)});
 
     return id;
 }
@@ -1017,7 +1019,7 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
            error if a cycle is detected and roll back the
            transaction.  Cycles can only occur when a derivation
            has multiple outputs. */
-        auto topoSortResult = topoSort(paths, [&](const StorePath & path) {
+        const auto topoSortResult = topoSort(paths, [&](const StorePath & path) {
             auto i = infos.find(path);
             return i == infos.end() ? StorePathSet() : i->second.references;
         });
@@ -1031,10 +1033,18 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
                         printStorePath(cycle.path),
                         printStorePath(cycle.parent));
                 },
-                [](auto &) { /* Success, continue */ }},
+                [](const std::vector<StorePath> &) { /* Success, continue */ }},
             topoSortResult);
 
         txn.commit();
+
+        /* Cache what's in the database, not `infos`: it lacks fields
+           like the registration time. */
+        if (pathInfoCache) {
+            auto cache(pathInfoCache->lock());
+            for (auto & [path, _] : infos)
+                cache->upsert(path, PathInfoCacheValue{.value = queryPathInfoInternal(*state, path)});
+        }
     });
 }
 
@@ -1092,16 +1102,29 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
 
             /* The path may have been created by another process in the meantime, so check again. */
             if (repair || !isValidPathUncached(info.path)) {
-
-                deletePath(realPath);
+                /* We'll restore to a temporary location accessible only to us first, confirm that
+                   the narHash/narSize/ca match after restoration and only then move the path into
+                   the expected location. */
+                auto [tempDir, tempDirFd] = createTempDirInStore();
+                AutoDelete delTempDir(tempDir);
+                auto tempName = OsFilename::fromPathAsserting("x");
+                std::filesystem::path tempPath = tempDir / tempName.path();
 
                 /* While restoring the path from the NAR, compute the hash
                    of the NAR. */
                 HashSink hashSink(HashAlgorithm::SHA256);
 
                 TeeSource wrapperSource{source, hashSink};
+                auto canonicalisingRestoreHooks =
+                    makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(config->getLocalSettings().ignoredAcls));
 
-                restorePath(realPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
+                RestoreSink restoreSink{
+                    tempDirFd.get(),
+                    tempName,
+                    config->getLocalSettings().fsyncStorePaths,
+                    canonicalisingRestoreHooks.get(),
+                };
+                parseDump(restoreSink, wrapperSource);
 
                 auto hashResult = hashSink.finish();
 
@@ -1122,13 +1145,13 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
                 if (info.ca) {
                     auto & specified = *info.ca;
                     auto actualHash = ({
-                        SourcePath sourcePath = requireStoreObjectAccessor(info.path, /*requireValidPath=*/false);
+                        SourcePath sourcePath = {makeFSSourceAccessor(tempPath)};
                         Hash h{HashAlgorithm::SHA256}; // throwaway def to appease C++
                         auto fim = specified.method.getFileIngestionMethod();
                         switch (fim) {
                         case FileIngestionMethod::Flat:
                         case FileIngestionMethod::NixArchive: {
-                            HashModuloSink caSink{
+                            MaskedHashSink caSink{
                                 specified.hash.algo,
                                 std::string{info.path.hashPart()},
                             };
@@ -1154,9 +1177,34 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
                     }
                 }
 
-                autoGC();
+                /* Now that the content address / signed NAR contents is checked, we can move the path into place.
+                   TODO: We should use atomic exchange (RENAME_EXCHANGE and renamex_np with RENAME_SWAP) if possible. */
 
-                canonicalisePathMetaData(realPath, {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)});
+                /* Delete the path for good measure even if not repairing. */
+                deletePath(realPath);
+
+                try {
+                    /* movePath and not renameFile because at this point the top-level directory is
+                       read-only. */
+                    movePath(tempPath, realPath);
+                } catch (const SystemError & e) {
+                    if (!e.is(std::errc::cross_device_link))
+                        throw;
+
+                    /* Apparently this can happen even on the same filesystem (and the paths that are renamed above
+                       are on the same filesystem) with overlayfs https://github.com/NixOS/nix/issues/6262.
+                       Since we couldn't rename, this won't be atomic and we have to gradually copy to the realPath. */
+                    warn("can't rename %s as %s, copying instead", PathFmt(tempPath), PathFmt(realPath));
+                    auto copySink = RestoreSink::forPath(
+                        realPath, /*startFsync=*/false, /*hooks=*/canonicalisingRestoreHooks.get());
+                    copyRecursive(*makeFSSourceAccessor(tempPath), CanonPath::root, copySink);
+                }
+
+                /* Clean up the staging directory. */
+                delTempDir.deletePath();
+                tempDirFd.close();
+
+                autoGC();
 
                 optimisePath(realPath, repair); // FIXME: combine with hashPath()
 
@@ -1217,38 +1265,35 @@ StorePath LocalStore::addToStoreFromDump(
        path. */
     bool inMemory = false;
 
-    struct Free
-    {
-        void operator()(void * v)
-        {
-            free(v);
-        }
-    };
-
-    std::unique_ptr<char, Free> dumpBuffer(nullptr);
-    std::string_view dump;
+    /* Because std::string has resize_and_overwrite. */
+    std::string dump;
 
     /* Fill out buffer, and decide whether we are working strictly in
        memory based on whether we break out because the buffer is full
        or the original source is empty */
     while (dump.size() < localSettings.narBufferSize) {
-        auto oldSize = dump.size();
+        const auto oldSize = dump.size();
         constexpr size_t chunkSize = 65536;
         auto want = std::min(chunkSize, localSettings.narBufferSize - oldSize);
-        if (auto tmp = realloc(dumpBuffer.get(), oldSize + want)) {
-            dumpBuffer.release();
-            dumpBuffer.reset((char *) tmp);
-        } else {
-            throw std::bad_alloc();
-        }
-        auto got = 0;
-        Finally cleanup([&]() { dump = {dumpBuffer.get(), dump.size() + got}; });
-        try {
-            got = source.read(dumpBuffer.get() + oldSize, want);
-        } catch (EndOfFile &) {
-            inMemory = true;
+        std::exception_ptr ex;
+        dump.resize_and_overwrite(
+            oldSize + want,
+            [&inMemory, &source, &ex, sz = oldSize](char * buf, std::size_t bufSize) -> std::string::size_type {
+                try {
+                    auto got = source.read(buf + sz, bufSize - sz);
+                    return sz + got;
+                } catch (EndOfFile &) {
+                    inMemory = true;
+                    return sz;
+                } catch (...) {
+                    ex = std::current_exception();
+                    return sz;
+                }
+            });
+        if (ex)
+            std::rethrow_exception(ex);
+        if (inMemory)
             break;
-        }
     }
 
     std::unique_ptr<AutoDelete> delTempDir;
@@ -1262,6 +1307,8 @@ StorePath LocalStore::addToStoreFromDump(
        wrong sort, and we need to rehash.
        References are also in store path, if scanning we will need to move */
     bool inMemoryAndDontNeedRestore = inMemory && methodsMatch && !filterReferences;
+    auto canonicalisingRestoreHooks =
+        makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(config->getLocalSettings().ignoredAcls));
 
     if (!inMemoryAndDontNeedRestore) {
         /* Drain what we pulled so far, and then keep on pulling */
@@ -1270,12 +1317,18 @@ StorePath LocalStore::addToStoreFromDump(
 
         std::tie(tempDir, tempDirFd) = createTempDirInStore();
         delTempDir = std::make_unique<AutoDelete>(tempDir);
-        tempPath = tempDir / "x";
+        auto tempName = OsFilename::fromPathAsserting("x");
+        tempPath = tempDir / tempName.path();
 
-        restorePath(tempPath, bothSource, dumpMethod, localSettings.fsyncStorePaths);
+        RestoreSink restoreSink{
+            tempDirFd.get(),
+            tempName,
+            localSettings.fsyncStorePaths,
+            canonicalisingRestoreHooks.get(),
+        };
+        restorePath(restoreSink, bothSource, dumpMethod);
 
-        dumpBuffer.reset();
-        dump = {};
+        std::string().swap(dump);
     }
 
     auto [dumpHash, size] = hashSink->finish();
@@ -1323,9 +1376,12 @@ StorePath LocalStore::addToStoreFromDump(
                 auto fim = hashMethod.getFileIngestionMethod();
                 switch (fim) {
                 case FileIngestionMethod::Flat:
-                case FileIngestionMethod::NixArchive:
-                    restorePath(realPath, dumpSource, (FileSerialisationMethod) fim, localSettings.fsyncStorePaths);
+                case FileIngestionMethod::NixArchive: {
+                    auto restoreSink =
+                        RestoreSink::forPath(realPath, localSettings.fsyncStorePaths, canonicalisingRestoreHooks.get());
+                    restorePath(restoreSink, dumpSource, (FileSerialisationMethod) fim);
                     break;
+                }
                 case FileIngestionMethod::Git:
                     // doesn't correspond to serialization method, so
                     // this should be unreachable
@@ -1333,7 +1389,23 @@ StorePath LocalStore::addToStoreFromDump(
                 }
             } else {
                 /* Move the temporary path we restored above. */
-                moveFile(tempPath, realPath);
+                try {
+                    /* movePath and not renameFile because at this point the top-level directory is
+                       read-only. */
+                    movePath(tempPath, realPath);
+                } catch (const SystemError & e) {
+                    if (!e.is(std::errc::cross_device_link))
+                        throw;
+
+                    /* Apparently this can happen even on the same filesystem (and the paths that are renamed above
+                       are on the same filesystem) with overlayfs https://github.com/NixOS/nix/issues/6262.
+                       Since we couldn't rename, this won't be atomic and we have to gradually copy to the realPath. */
+                    warn("can't rename %s as %s, copying instead", PathFmt(tempPath), PathFmt(realPath));
+                    auto copySink = RestoreSink::forPath(
+                        realPath, /*startFsync=*/false, /*hooks=*/canonicalisingRestoreHooks.get());
+                    copyRecursive(*makeFSSourceAccessor(tempPath), CanonPath::root, copySink);
+                    delTempDir->deletePath();
+                }
             }
 
             /* For computing the nar hash. In recursive SHA-256 mode, this
@@ -1344,9 +1416,6 @@ StorePath LocalStore::addToStoreFromDump(
                 dumpPath(realPath, narSink);
                 narHash = narSink.finish();
             }
-
-            canonicalisePathMetaData(
-                realPath, {NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)}); // FIXME: merge into restorePath
 
             optimisePath(realPath, repair);
 
@@ -1380,11 +1449,12 @@ std::pair<std::filesystem::path, AutoCloseFD> LocalStore::createTempDirInStore()
            the GC between createTempDir() and when we acquire a lock on it.
            We'll repeat until 'tmpDir' exists and we've locked it.
            Make the directory accessible only to the current user. */
-        tmpDirFn = createTempDir(std::filesystem::path{config->realStoreDir.get()}, "tmp", /*mode=*/0700);
-        tmpDirFd = openDirectory(tmpDirFn, FinalSymlink::DontFollow);
-        if (!tmpDirFd) {
+        tmpDirFn = createTempDir(config->realStoreDir.get(), "tmp", /*mode=*/0700);
+        auto tmpDirFdOrError = openDirectory(tmpDirFn, FinalSymlink::DontFollow);
+        if (!tmpDirFdOrError) {
             continue;
         }
+        tmpDirFd = std::move(tmpDirFdOrError).value();
         lockedByUs = lockFile(tmpDirFd.get(), ltWrite, true);
     } while (!pathExists(tmpDirFn) || !lockedByUs);
     return {tmpDirFn, std::move(tmpDirFd)};
@@ -1626,12 +1696,17 @@ void LocalStore::addSignatures(const StorePath & storePath, const std::set<Signa
         SQLiteTxn txn(state->db);
 
         auto info = std::const_pointer_cast<ValidPathInfo>(queryPathInfoInternal(*state, storePath));
+        if (!info)
+            throw InvalidPath("path '%s' is not valid", printStorePath(storePath));
 
         info->sigs.insert(sigs.begin(), sigs.end());
 
         updatePathInfo(*state, *info);
 
         txn.commit();
+
+        if (pathInfoCache)
+            pathInfoCache->lock()->upsert(storePath, PathInfoCacheValue{.value = info});
     });
 }
 

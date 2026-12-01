@@ -35,8 +35,15 @@ public:
     {
     }
 
+    template<RuntimeMessage S>
+    explicit EvalBaseError(EvalState & state, const S & msg)
+        : CloneableError(msg)
+        , state(state)
+    {
+    }
+
     template<typename... Args>
-    explicit EvalBaseError(EvalState & state, const std::string & formatString, const Args &... formatArgs)
+    explicit EvalBaseError(EvalState & state, FormatString<sizeof...(Args)> formatString, const Args &... formatArgs)
         : CloneableError(formatString, formatArgs...)
         , state(state)
     {
@@ -50,14 +57,56 @@ public:
  * cached in pure mode. This means that they should not depend on the configuration or the overall environment.
  */
 MakeError(EvalError, EvalBaseError);
-MakeError(ParseError, Error);
 MakeError(AssertionError, EvalError);
 MakeError(ThrownError, AssertionError);
 MakeError(Abort, EvalError);
 MakeError(TypeError, EvalError);
 MakeError(UndefinedVarError, EvalError);
 MakeError(MissingArgumentError, EvalError);
-MakeError(InfiniteRecursionError, EvalError);
+
+class ParseError final : public CloneableError<ParseError, Error>
+{
+    bool isUnexpectedEOF = false;
+
+    void anchor() override;
+
+public:
+    using CloneableError::CloneableError;
+
+    ParseError && setIncomplete(bool val) &&
+    {
+        isUnexpectedEOF = val;
+        return std::move(*this);
+    }
+
+    /**
+     * Whether the parser expected more input.
+     */
+    bool isIncomplete() const noexcept
+    {
+        return isUnexpectedEOF;
+    }
+};
+
+class InfiniteRecursionError : public CloneableError<InfiniteRecursionError, EvalError>
+{
+    void anchor() override;
+
+public:
+
+    /**
+     * Memory location of the Value that was found to be a blackhole, used to
+     * mark where the recursion starts in the printed trace. Only pointer
+     * identity is of interest.
+     */
+    const Value * const v;
+
+    explicit InfiniteRecursionError(EvalState & state, const Value * v, FormatString<0> msg)
+        : CloneableError(state, msg)
+        , v(v)
+    {
+    }
+};
 
 /**
  * Resource exhaustion error when evaluation exceeds max-call-depth.
@@ -105,9 +154,8 @@ class EvalErrorBuilder final
 {
     friend class EvalState;
 
-    template<typename... Args>
-    explicit EvalErrorBuilder(EvalState & state, const Args &... args)
-        : error(T(state, args...))
+    explicit EvalErrorBuilder(T && error)
+        : error(std::move(error))
     {
     }
 
@@ -134,7 +182,7 @@ public:
 
     template<typename... Args>
     [[nodiscard, gnu::noinline]] EvalErrorBuilder<T> &
-    addTrace(PosIdx pos, std::string_view formatString, const Args &... formatArgs);
+    addTrace(PosIdx pos, FormatString<sizeof...(Args)> formatString, const Args &... formatArgs);
 
     /**
      * Delete the `EvalErrorBuilder` and throw the underlying exception.

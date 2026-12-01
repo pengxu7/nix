@@ -1,4 +1,5 @@
 #include "nix/util/current-process.hh"
+#include "nix/util/environment-variables.hh"
 #include "run.hh"
 #include "nix/cmd/command-installable-value.hh"
 #include "nix/main/shared.hh"
@@ -10,6 +11,7 @@
 #include "nix/expr/eval.hh"
 #include "nix/util/util.hh"
 #include "nix/store/globals.hh"
+#include "nix/util/system-error.hh"
 
 #include <filesystem>
 
@@ -18,22 +20,9 @@
 #  include "nix/store/personality.hh"
 #endif
 
-extern char ** environ __attribute__((weak));
-
 namespace nix {
 
 std::string chrootHelperName = "__run_in_chroot";
-
-/* Convert `env` to a list of strings suitable for `execve`'s `envp` argument. */
-Strings toEnvp(StringMap env)
-{
-    Strings envStrs;
-    for (auto & i : env) {
-        envStrs.push_back(i.first + "=" + i.second);
-    }
-
-    return envStrs;
-}
 
 void execProgramInStore(
     ref<Store> store,
@@ -45,16 +34,8 @@ void execProgramInStore(
 {
     logger->stop();
 
-    char ** envp;
-    Strings envStrs;
-    std::vector<char *> envCharPtrs;
-    if (env.has_value()) {
-        envStrs = toEnvp(env.value());
-        envCharPtrs = stringsToCharPtrs(envStrs);
-        envp = envCharPtrs.data();
-    } else {
-        envp = environ;
-    }
+    if (env)
+        replaceEnv(*env);
 
     restoreProcessContext();
 
@@ -83,7 +64,8 @@ void execProgramInStore(
         for (auto & arg : args)
             helperArgs.push_back(arg);
 
-        execve(getSelfExe().value_or("nix").string().c_str(), stringsToCharPtrs(helperArgs).data(), envp);
+        /* TODO: Gate this behind __linux__ and just exec /proc/self/exe. */
+        execv(getSelfExe().value_or("nix").string().c_str(), stringsToCharPtrs(helperArgs).data());
 
         throw SysError("could not execute chroot helper");
     }
@@ -92,16 +74,14 @@ void execProgramInStore(
     if (system)
         linux::setPersonality({
             .system = *system,
-            .impersonateLinux26 = settings.getLocalSettings().impersonateLinux26,
+            .disableASLR = false,
         });
 #endif
 
-    if (useLookupPath == UseLookupPath::Use) {
-        // We have to set `environ` by hand because there is no `execvpe` on macOS.
-        environ = envp;
-        execvp(program.c_str(), stringsToCharPtrs(args).data());
-    } else
-        execve(program.c_str(), stringsToCharPtrs(args).data(), envp);
+    if (useLookupPath == UseLookupPath::Use)
+        execvp(requireCString(program), stringsToCharPtrs(args).data());
+    else
+        execv(requireCString(program), stringsToCharPtrs(args).data());
 
     throw SysError("unable to execute '%s'", program);
 }
@@ -214,14 +194,25 @@ void chrootHelper(int argc, char ** argv)
             std::filesystem::path dst = tmpDir / entry.path().filename();
             if (pathExists(dst))
                 continue;
-            auto st = entry.symlink_status();
-            if (std::filesystem::is_directory(st)) {
+            /* `symlink_status`, not `nix::lstat`: this only runs on Linux,
+               where it is right, and `entry` already has it. Once
+               `DirectoryIterator` becomes our own implementation, this will
+               go away. */
+            NIX_INCOMPLETE_SWITCH_BEGIN
+            switch (entry.symlink_status().type()) {
+            case std::filesystem::file_type::directory:
                 if (mkdir(dst.c_str(), 0700) == -1)
                     throw SysError("creating directory %s", PathFmt(dst));
                 if (mount(src.c_str(), dst.c_str(), "", MS_BIND | MS_REC, 0) == -1)
                     throw SysError("mounting %s on %s", PathFmt(src), PathFmt(dst));
-            } else if (std::filesystem::is_symlink(st))
+                break;
+            case std::filesystem::file_type::symlink:
                 createSymlink(readLink(src), dst);
+                break;
+            default:
+                break;
+            }
+            NIX_INCOMPLETE_SWITCH_END
         }
 
         char * cwd = getcwd(0, 0);
@@ -248,11 +239,11 @@ void chrootHelper(int argc, char ** argv)
     if (system != "")
         linux::setPersonality({
             .system = system,
-            .impersonateLinux26 = settings.getLocalSettings().impersonateLinux26,
+            .disableASLR = false,
         });
 #  endif
 
-    execvp(cmd.c_str(), stringsToCharPtrs(args).data());
+    execvp(requireCString(cmd), stringsToCharPtrs(args).data());
 
     throw SysError("unable to exec '%s'", cmd);
 

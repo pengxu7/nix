@@ -52,6 +52,17 @@ struct RemoteStore : public virtual Store, public virtual GcStore, public virtua
 private:
     void anchor() override;
 
+    /**
+     * Add a content-addressable store path. `dump` will be drained.
+     */
+    ref<const ValidPathInfo> addCAToStore(
+        Source & dump,
+        std::string_view name,
+        ContentAddressMethod caMethod,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        RepairFlag repair);
+
 public:
     using Config = RemoteStoreConfig;
 
@@ -83,18 +94,6 @@ public:
     StorePathSet querySubstitutablePaths(const StorePathSet & paths) override;
 
     void querySubstitutablePathInfos(const StorePathCAMap & paths, SubstitutablePathInfos & infos) override;
-
-    /**
-     * Add a content-addressable store path. `dump` will be drained.
-     */
-    ref<const ValidPathInfo> addCAToStore(
-        Source & dump,
-        std::string_view name,
-        ContentAddressMethod caMethod,
-        HashAlgorithm hashAlgo,
-        const StorePathSet & references,
-        RepairFlag repair);
-
     /**
      * Add a content-addressable store path. `dump` will be drained.
      */
@@ -112,7 +111,7 @@ public:
     void
     addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
-    void registerDrvOutput(const Realisation & info) override;
+    void registerDrvOutputUnchecked(const Realisation & info) override;
 
     void submitOutput(const SingleDerivedPath & path, const OutputName & output) override;
 
@@ -127,6 +126,8 @@ public:
         const DrvOutput &, Callback<std::shared_ptr<const UnkeyedRealisation>> callback) noexcept override;
 
     ref<Builder> getBuilder(std::shared_ptr<Store> evalStore) override;
+
+    void addTempRoots(const StorePathSet & paths) override;
 
     void addTempRoot(const StorePath & path) override;
 
@@ -199,7 +200,7 @@ protected:
 private:
 
     /**
-     * Same as the default implemenation of `RemoteStore::getFSAccessor`, but with a more preceise return type.
+     * Same as the default implementation of `RemoteStore::getFSAccessor`, but with a more preceise return type.
      */
     ref<RemoteFSAccessor> getRemoteFSAccessor(bool requireValidPath = true);
 

@@ -1,10 +1,22 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <vector>
+
 #include "nix/util/file-system-at.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/fs-sink.hh"
 #include "nix/util/tests/gmock-matchers.hh"
+#include "nix/util/tests/result.hh"
+#include "nix/util/system-error.hh"
+
+#ifdef _WIN32
+#  include "nix/util/tests/wine.hh"
+#  include "nix/util/windows-environment.hh"
+#else
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 namespace nix {
 
@@ -14,11 +26,12 @@ namespace nix {
 
 TEST(readLinkAt, works)
 {
-#ifdef _WIN32
-    GTEST_SKIP() << "Broken on Windows";
-#endif
     std::filesystem::path tmpDir = nix::createTempDir();
     nix::AutoDelete delTmpDir(tmpDir, /*recursive=*/true);
+#ifdef _WIN32
+    if (windows::isWine() && !windows::wineSymlinksSupported(tmpDir))
+        GTEST_SKIP() << "Wine doesn't seem to be able to create symlinks here";
+#endif
 
     constexpr size_t maxPathLength =
 #ifdef _WIN32
@@ -32,15 +45,13 @@ TEST(readLinkAt, works)
 
     bool hasLongSymlinks = true;
     {
-        RestoreSink sink(/*startFsync=*/false);
-        sink.dstPath = tmpDir;
-        sink.dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
-        sink.createSymlink(CanonPath("link"), "target");
-        sink.createSymlink(CanonPath("relative"), "../relative/path");
-        sink.createSymlink(CanonPath("absolute"), "/absolute/path");
+        RestoreSink::Directory root{testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow))};
+        root.createChild("link"_filename, [](auto & s) { s.createSymlink("target"); });
+        root.createChild("relative"_filename, [](auto & s) { s.createSymlink("../relative/path"); });
+        root.createChild("absolute"_filename, [](auto & s) { s.createSymlink("/absolute/path"); });
         try {
-            sink.createSymlink(CanonPath("medium"), mediumTarget);
-            sink.createSymlink(CanonPath("long"), longTarget);
+            root.createChild("medium"_filename, [&](auto & s) { s.createSymlink(mediumTarget); });
+            root.createChild("long"_filename, [&](auto & s) { s.createSymlink(longTarget); });
         } catch (SystemError & e) {
             if (e.is(std::errc::filename_too_long)) {
                 hasLongSymlinks = false;
@@ -48,31 +59,37 @@ TEST(readLinkAt, works)
                 throw;
             }
         }
-        sink.createDirectory(CanonPath("a"));
-        sink.createDirectory(CanonPath("a/b"));
-        sink.createSymlink(CanonPath("a/b/link"), "nested_target");
-        sink.createRegularFile(CanonPath("regular"), [](CreateRegularFileSink &) {});
-        sink.createDirectory(CanonPath("dir"));
+        root.createChild("a"_filename, [](auto & s) {
+            s.createDirectory([](auto & a) {
+                a.createChild("b"_filename, [](auto & s) {
+                    s.createDirectory([](auto & b) {
+                        b.createChild("link"_filename, [](auto & s) { s.createSymlink("nested_target"); });
+                    });
+                });
+            });
+        });
+        root.createChild("regular"_filename, [](auto & s) { s.createRegularFile(false, [](auto &) {}); });
+        root.createChild("dir"_filename, [](auto & s) { s.createDirectory([](auto &) {}); });
     }
 
-    auto dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
+    auto dirFd = testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow));
 
-    EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("link")), OS_STR("target"));
-    EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("relative")), OS_STR("../relative/path"));
-    EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("absolute")), OS_STR("/absolute/path"));
+    EXPECT_EQ(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("link")), OS_STR("target"));
+    EXPECT_EQ(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("relative")), OS_STR("../relative/path"));
+    EXPECT_EQ(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("absolute")), OS_STR("/absolute/path"));
     if (hasLongSymlinks) {
-        EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("medium")), string_to_os_string(mediumTarget));
-        EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("long")), string_to_os_string(longTarget));
+        EXPECT_EQ(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("medium")), string_to_os_string(mediumTarget));
+        EXPECT_EQ(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("long")), string_to_os_string(longTarget));
     }
     EXPECT_EQ(readLinkAt(dirFd.get(), CanonPath("a/b/link")), OS_STR("nested_target"));
 
-    auto subDirFd = openDirectory(tmpDir / "a", FinalSymlink::Follow);
+    auto subDirFd = testing::valueOrFail(openDirectory(tmpDir / "a", FinalSymlink::Follow));
     EXPECT_EQ(readLinkAt(subDirFd.get(), CanonPath("b/link")), OS_STR("nested_target"));
 
     // Test error cases - expect SystemError on both platforms
-    EXPECT_THROW(readLinkAt(dirFd.get(), CanonPath("regular")), SystemError);
-    EXPECT_THROW(readLinkAt(dirFd.get(), CanonPath("dir")), SystemError);
-    EXPECT_THROW(readLinkAt(dirFd.get(), CanonPath("nonexistent")), SystemError);
+    EXPECT_THROW(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("regular")), SystemError);
+    EXPECT_THROW(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("dir")), SystemError);
+    EXPECT_THROW(readLinkAt(dirFd.get(), OsFilename::fromPathAsserting("nonexistent")), SystemError);
 }
 
 /* ----------------------------------------------------------------------------
@@ -81,51 +98,76 @@ TEST(readLinkAt, works)
 
 TEST(openFileEnsureBeneathNoSymlinks, works)
 {
-#ifdef _WIN32
-    GTEST_SKIP() << "Broken on Windows";
-#endif
     std::filesystem::path tmpDir = nix::createTempDir();
     nix::AutoDelete delTmpDir(tmpDir, /*recursive=*/true);
+#ifdef _WIN32
+    if (windows::isWine() && !windows::wineSymlinksSupported(tmpDir))
+        GTEST_SKIP() << "Wine doesn't seem to be able to create symlinks here";
+#endif
 
     {
-        RestoreSink sink(/*startFsync=*/false);
-        sink.dstPath = tmpDir;
-        sink.dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
-        sink.createDirectory(CanonPath("a"));
-        sink.createDirectory(CanonPath("c"));
-        sink.createDirectory(CanonPath("c/d"));
-        sink.createRegularFile(CanonPath("c/d/regular"), [](CreateRegularFileSink & crf) { crf("some contents"); });
-        sink.createSymlink(CanonPath("a/absolute_symlink"), tmpDir.string());
-        sink.createSymlink(CanonPath("a/relative_symlink"), "../.");
-        sink.createSymlink(CanonPath("a/broken_symlink"), "./nonexistent");
-        sink.createDirectory(CanonPath("a/b"), [](FileSystemObjectSink & dirSink, const CanonPath & relPath) {
-            dirSink.createDirectory(CanonPath("d"));
-            dirSink.createSymlink(CanonPath("c"), "./d");
+        RestoreSink::Directory root{testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow))};
+        root.createChild("a"_filename, [&](auto & s) {
+            s.createDirectory([&](auto & a) {
+                a.createChild("absolute_symlink"_filename, [&](auto & s) { s.createSymlink(tmpDir.string()); });
+                a.createChild("relative_symlink"_filename, [](auto & s) { s.createSymlink("../."); });
+                a.createChild("broken_symlink"_filename, [](auto & s) { s.createSymlink("./nonexistent"); });
+                a.createChild("b"_filename, [](auto & s) {
+                    s.createDirectory([](auto & b) {
+                        b.createChild("d"_filename, [](auto & s) { s.createDirectory([](auto &) {}); });
+                        b.createChild("c"_filename, [](auto & s) { s.createSymlink("./d"); });
+                    });
+                });
+            });
         });
-        EXPECT_THROW(sink.createDirectory(CanonPath("a/b/c/e")), SymlinkNotAllowed);
-        // Test that symlinks in intermediate path are detected during nested operations
-        EXPECT_THROW(
-            sink.createDirectory(
-                CanonPath("a/b/c/f"), [](FileSystemObjectSink & dirSink, const CanonPath & relPath) {}),
-            SymlinkNotAllowed);
-        EXPECT_THROW(
-            sink.createRegularFile(
-                CanonPath("a/b/c/regular"), [](CreateRegularFileSink & crf) { crf("some contents"); }),
-            SymlinkNotAllowed);
+        root.createChild("c"_filename, [](auto & s) {
+            s.createDirectory([](auto & c) {
+                c.createChild("d"_filename, [](auto & s) {
+                    s.createDirectory([](auto & d) {
+                        d.createChild("regular"_filename, [](auto & s) {
+                            s.createRegularFile(false, [](auto & crf) { crf("some contents"); });
+                        });
+                    });
+                });
+            });
+        });
     }
 
-    auto dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
+    /* A sink only ever creates new entries, so it can't be made to
+       traverse a symlink: creating where one (or anything else) already
+       exists fails. */
+    {
+        RestoreSink::Directory ab{testing::valueOrFail(openDirectory(tmpDir / "a" / "b", FinalSymlink::Follow))};
+        for (auto name : {"c"_filename, "d"_filename})
+            for (auto & create : std::vector<FileSystemObjectSink::OnDirectory::ChildCreatedCallback>{
+                     [](auto & s) {
+                         s.createDirectory([](auto & dir) {
+                             dir.createChild(
+                                 "pwned"_filename, [](auto & s) { s.createRegularFile(false, [](auto &) {}); });
+                         });
+                     },
+                     [](auto & s) { s.createRegularFile(false, [](auto & crf) { crf("pwned"); }); },
+                     [](auto & s) { s.createSymlink("pwned"); },
+                 })
+                EXPECT_THAT([&] { ab.createChild(name, create); }, testing::ThrowsSystemError(std::errc::file_exists))
+                    << name.str();
+
+        /* Nothing appeared at the symlink's target. */
+        EXPECT_TRUE(std::filesystem::is_empty(tmpDir / "a" / "b" / "d"));
+    }
+
+    auto dirFd = testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow));
 
     /* Helpers that wrap `openFileEnsureBeneathNoSymlinks` to throw
-       `SysError` on null-fd failure. This way every failure is an
+       `NativeSysError` on failure. This way every failure is an
        exception and tests can use plain `EXPECT_THROW`/`EXPECT_TRUE`
-       without juggling errno-vs-throw state. Callers that want to
-       check a specific errno can catch `SysError` and inspect
+       without juggling results and throws. Callers that want to
+       check a specific error can catch `SysError` and inspect
        `.errNo`. */
-    auto check = [](std::string_view what, AutoCloseFD fd) {
+    auto check = [](std::string_view what, Result<AutoCloseFD, NativeError> fd) {
         if (!fd)
-            throw SysError("openFileEnsureBeneathNoSymlinks: %s", what);
-        return fd;
+            throw NativeSysError(fd.error(), "openFileEnsureBeneathNoSymlinks: %s", what);
+        return std::move(fd).value();
     };
 
     auto openRead = [&](std::string_view path) -> AutoCloseFD {
@@ -188,6 +230,9 @@ TEST(openFileEnsureBeneathNoSymlinks, works)
     };
 
     using nix::testing::ThrowsSysError;
+#ifdef _WIN32
+    using nix::testing::ThrowsWinError;
+#endif
 
     // Symlinks in the path (any position) are rejected.
     EXPECT_THROW(openRead("a/absolute_symlink"), SymlinkNotAllowed);
@@ -234,10 +279,31 @@ TEST(openFileEnsureBeneathNoSymlinks, works)
 #endif
     EXPECT_THROW(openCreateExclusive("a/absolute_symlink/broken_symlink"), SymlinkNotAllowed);
 
-    // Non-symlink failure modes: errno must survive.
-    EXPECT_THAT([&] { openRead("c/d/regular/a"); }, ThrowsSysError(ENOTDIR));
-    EXPECT_THAT([&] { openReadDir("c/d/regular"); }, ThrowsSysError(ENOTDIR));
-    EXPECT_THAT([&] { openRead("c/d/nonexistent"); }, ThrowsSysError(ENOENT));
+    // Non-symlink failure modes: error codes must survive.
+    EXPECT_THAT(
+        [&] { openRead("c/d/regular/a"); },
+#ifdef _WIN32
+        ThrowsWinError(ERROR_DIRECTORY)
+#else
+        ThrowsSysError(ENOTDIR)
+#endif
+    );
+    EXPECT_THAT(
+        [&] { openReadDir("c/d/regular"); },
+#ifdef _WIN32
+        ThrowsWinError(ERROR_DIRECTORY)
+#else
+        ThrowsSysError(ENOTDIR)
+#endif
+    );
+    EXPECT_THAT(
+        [&] { openRead("c/d/nonexistent"); },
+#ifdef _WIN32
+        ThrowsWinError(ERROR_FILE_NOT_FOUND)
+#else
+        ThrowsSysError(ENOENT)
+#endif
+    );
 
     // Happy paths.
     EXPECT_TRUE(openRead("c/d/regular"));
@@ -263,26 +329,31 @@ TEST(openFileEnsureBeneathNoSymlinksDeathTest, rejectsONofollow)
     nix::AutoDelete delTmpDir(tmpDir, /*recursive=*/true);
 
     {
-        RestoreSink sink(/*startFsync=*/false);
-        sink.dstPath = tmpDir;
-        sink.dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
-        sink.createRegularFile(CanonPath("file"), [](CreateRegularFileSink & crf) {});
+        RestoreSink::Directory root{testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow))};
+        root.createChild("file"_filename, [](auto & s) { s.createRegularFile(false, [](auto & crf) {}); });
     }
 
-    auto dirFd = openDirectory(tmpDir, FinalSymlink::Follow);
+    auto dirFd = testing::valueOrFail(openDirectory(tmpDir, FinalSymlink::Follow));
 
     /* The function asserts that callers don't pass `O_NOFOLLOW` — it
        owns symlink policy. Verify the assert fires for every flag
        combination that includes `O_NOFOLLOW`. */
     EXPECT_DEATH(
-        openFileEnsureBeneathNoSymlinks(dirFd.get(), CanonPath("file"), O_RDONLY | O_NOFOLLOW, 0), "O_NOFOLLOW");
+        (void) openFileEnsureBeneathNoSymlinks(
+            dirFd.get(), OsFilename::fromPathAsserting("file"), O_RDONLY | O_NOFOLLOW, 0),
+        "O_NOFOLLOW");
     EXPECT_DEATH(
-        openFileEnsureBeneathNoSymlinks(dirFd.get(), CanonPath("file"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0),
+        (void) openFileEnsureBeneathNoSymlinks(
+            dirFd.get(), OsFilename::fromPathAsserting("file"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0),
         "O_NOFOLLOW");
 #  if defined(__linux__)
-    EXPECT_DEATH(openFileEnsureBeneathNoSymlinks(dirFd.get(), CanonPath("file"), O_PATH | O_NOFOLLOW, 0), "O_NOFOLLOW");
     EXPECT_DEATH(
-        openFileEnsureBeneathNoSymlinks(dirFd.get(), CanonPath("file"), O_PATH | O_DIRECTORY | O_NOFOLLOW, 0),
+        (void) openFileEnsureBeneathNoSymlinks(
+            dirFd.get(), OsFilename::fromPathAsserting("file"), O_PATH | O_NOFOLLOW, 0),
+        "O_NOFOLLOW");
+    EXPECT_DEATH(
+        (void) openFileEnsureBeneathNoSymlinks(
+            dirFd.get(), OsFilename::fromPathAsserting("file"), O_PATH | O_DIRECTORY | O_NOFOLLOW, 0),
         "O_NOFOLLOW");
 #  endif
 }

@@ -1,10 +1,12 @@
 #include "nix/store/store-registration.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/callback.hh"
 #include "nix/util/memory-source-accessor.hh"
 #include "nix/util/json-utils.hh"
 #include "nix/store/dummy-store-impl.hh"
 #include "nix/store/realisation.hh"
+#include "nix/store/derivation/aterm.hh"
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 
@@ -79,8 +81,7 @@ class WholeStoreViewAccessor : public SourceAccessor
 public:
     WholeStoreViewAccessor()
     {
-        MemorySink sink{rootPathAccessor};
-        sink.createDirectory(CanonPath::root);
+        rootPathAccessor.addDirectory(CanonPath::root);
     }
 
     void addObject(std::string_view baseName, ref<MemorySourceAccessor> accessor)
@@ -228,7 +229,7 @@ public:
         if (info.path.isDerivation()) {
             warn("back compat supporting `addToStore` for inserting derivations in dummy store");
             writeDerivation(
-                parseDerivation(*this, accessor->readFile(CanonPath::root), Derivation::nameFromPath(info.path)));
+                derivation::parse(*this, accessor->readFile(CanonPath::root), Derivation::nameFromPath(info.path)));
             return;
         }
 
@@ -251,7 +252,7 @@ public:
         const StorePathSet & references = StorePathSet(),
         RepairFlag repair = NoRepair) override
     {
-        if (isDerivation(name))
+        if (isDerivationFileName(name))
             throw Error("Do not insert derivation into dummy store with `addToStoreFromDump`");
 
         if (config->readOnly)
@@ -265,18 +266,7 @@ public:
         {
             MemorySink tempSink{*temp};
 
-            // TODO factor this out into `restorePath`, same todo on it.
-            switch (dumpMethod) {
-            case FileSerialisationMethod::NixArchive:
-                parseDump(tempSink, source);
-                break;
-            case FileSerialisationMethod::Flat: {
-                // Replace root dir with file so next part succeeds.
-                temp->root = MemorySourceAccessor::File::Regular{};
-                tempSink.createRegularFile(CanonPath::root, [&](auto & sink) { source.drainInto(sink); });
-                break;
-            }
-            }
+            restorePath(tempSink, source, dumpMethod);
         }
 
         auto hash = hashPath({temp, CanonPath::root}, hashMethod.getFileIngestionMethod(), hashAlgo).first;
@@ -341,7 +331,7 @@ public:
         return readDerivation(drvPath);
     }
 
-    void registerDrvOutput(const Realisation & output) override
+    void registerDrvOutputUnchecked(const Realisation & output) override
     {
         buildTrace.insert_or_visit({output.id.drvPath, {{output.id.outputName, output}}}, [&](auto & kv) {
             kv.second.insert_or_assign(output.id.outputName, output);
@@ -371,7 +361,7 @@ public:
                 /* compute path info on demand */
                 auto res2 = make_ref<MemorySourceAccessor>();
                 res2->root = MemorySourceAccessor::File::Regular{
-                    .contents = kv.second.unparse(*this, false),
+                    .contents = unparse(kv.second, *this),
                 };
                 res = std::move(res2).get_ptr();
             });

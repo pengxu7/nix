@@ -1,4 +1,5 @@
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/resolution.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/store/build/substitution-goal.hh"
 #include "nix/store/build/derivation-trampoline-goal.hh"
@@ -25,6 +26,10 @@ BuildResult LocalBuilder::buildDerivation(const StorePath & drvPath, const Basic
 
 void LocalBuilder::ensurePath(const StorePath & path)
 {
+    /* Protect existing paths too, before checking validity so that GC cannot
+       delete the path between the check and registering the root. */
+    store->addTempRoot(path);
+
     /* If the path is already valid, we're done. */
     if (store->isValidPath(path))
         return;
@@ -58,7 +63,7 @@ void Worker::buildPaths(const std::vector<DerivedPath> & reqs, BuildMode buildMo
             if (auto i2 = dynamic_cast<DerivationTrampolineGoal *>(i.get()))
                 failed.insert(i2->drvReq->to_string(store));
             else if (auto i2 = dynamic_cast<PathSubstitutionGoal *>(i.get()))
-                failed.insert(store.printStorePath(i2->storePath));
+                failed.insert(store.printStorePath(i2->getStorePath()));
         }
     }
 
@@ -90,10 +95,10 @@ std::vector<KeyedBuildResult> Worker::buildPathsWithResults(const std::vector<De
     results.reserve(state.size());
 
     for (auto & [req, goalPtr] : state) {
-        /* Goals that were never started or were cancelled have exitCode
-           ecBusy and a default buildResult with empty errorMsg. Skip them
+        /* Goals that were never started or were cancelled have no exit
+           code and a default buildResult with empty errorMsg. Skip them
            to avoid reporting spurious failures with empty messages. */
-        if (goalPtr->exitCode == Goal::ecBusy)
+        if (!goalPtr->exitCode)
             continue;
         results.emplace_back(
             KeyedBuildResult{
@@ -107,7 +112,7 @@ std::vector<KeyedBuildResult> Worker::buildPathsWithResults(const std::vector<De
 
 BuildResult Worker::buildDerivation(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode)
 {
-    auto goal = makeDerivationTrampolineGoal(drvPath, OutputsSpec::All{}, drv.unresolve(), buildMode);
+    auto goal = makeDerivationTrampolineGoal(drvPath, OutputsSpec::All{}, unresolve(drv), buildMode);
 
     try {
         run(Goals{goal});

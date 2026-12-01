@@ -66,6 +66,47 @@ struct SourceAccessor;
 
 namespace flake {
 
+namespace {
+
+/**
+ * Per-`EvalState` state of libflake.
+ */
+struct LibFlakeState : EvalState::Extension
+{
+    /**
+     * The function defined by `call-flake.nix`.
+     */
+    RootValue vCallFlake;
+
+    const Symbol sInputs, sOutputs, sNixConfig, sUrl, sFlake, sFollows, sPublicKeys, sSourceInfo, sDir;
+
+    LibFlakeState(EvalState & state)
+        : vCallFlake(allocRootValue(state.allocValue()))
+        , sInputs(state.symbols.create("inputs"))
+        , sOutputs(state.symbols.create("outputs"))
+        , sNixConfig(state.symbols.create("nixConfig"))
+        , sUrl(state.symbols.create("url"))
+        , sFlake(state.symbols.create("flake"))
+        , sFollows(state.symbols.create("follows"))
+        , sPublicKeys(state.symbols.create("publicKeys"))
+        , sSourceInfo(state.symbols.create("sourceInfo"))
+        , sDir(state.symbols.create("dir"))
+    {
+        auto internalFS = make_ref<MemorySourceAccessor>();
+        internalFS->setPathDisplay("«flakes-internal»", "");
+        internalFS->addFile(
+            CanonPath("call-flake.nix"),
+            {
+#embed "call-flake.nix"
+            });
+        state.evalFile(SourcePath{internalFS, CanonPath("call-flake.nix")}, **vCallFlake);
+    }
+};
+
+} // namespace
+
+static EvalState::RegisterExtension<LibFlakeState> rLibFlakeState;
+
 static void forceTrivialValue(EvalState & state, Value & value, const PosIdx pos)
 {
     if (value.isThunk() && value.isTrivial())
@@ -89,9 +130,7 @@ static std::pair<std::map<FlakeId, FlakeInput>, fetchers::Attrs> parseFlakeInput
 
 static void parseFlakeInputAttr(EvalState & state, const Attr & attr, fetchers::Attrs & attrs)
 {
-// Allow selecting a subset of enum values
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wswitch-enum"
+    NIX_INCOMPLETE_SWITCH_BEGIN
     switch (attr.value->type()) {
     case nString:
         attrs.emplace(state.symbols[attr.name], std::string(attr.value->string_view()));
@@ -110,7 +149,7 @@ static void parseFlakeInputAttr(EvalState & state, const Attr & attr, fetchers::
         break;
     }
     default:
-        if (attr.name == state.symbols.create("publicKeys")) {
+        if (attr.name == state.getExtension(rLibFlakeState).sPublicKeys) {
             experimentalFeatureSettings.require(Xp::VerifiedFetches);
             NixStringContext emptyContext = {};
             attrs.emplace(
@@ -123,7 +162,7 @@ static void parseFlakeInputAttr(EvalState & state, const Attr & attr, fetchers::
                     showType(*attr.value))
                 .debugThrow();
     }
-#pragma GCC diagnostic pop
+    NIX_INCOMPLETE_SWITCH_END
 }
 
 static FlakeInput parseFlakeInput(
@@ -137,17 +176,14 @@ static FlakeInput parseFlakeInput(
 
     FlakeInput input;
 
-    auto sInputs = state.symbols.create("inputs");
-    auto sUrl = state.symbols.create("url");
-    auto sFlake = state.symbols.create("flake");
-    auto sFollows = state.symbols.create("follows");
+    auto & libFlakeState = state.getExtension(rLibFlakeState);
 
     fetchers::Attrs attrs;
     std::optional<std::string> url;
 
     for (auto & attr : *value->attrs()) {
         try {
-            if (attr.name == sUrl) {
+            if (attr.name == libFlakeState.sUrl) {
                 forceTrivialValue(state, *attr.value, pos);
                 if (attr.value->type() == nString)
                     url = attr.value->string_view();
@@ -166,13 +202,13 @@ static FlakeInput parseFlakeInput(
                         showType(attr.value->type()),
                         state.positions[attr.pos]);
                 attrs.emplace("url", *url);
-            } else if (attr.name == sFlake) {
+            } else if (attr.name == libFlakeState.sFlake) {
                 expectType(state, nBool, *attr.value, attr.pos);
                 input.isFlake = attr.value->boolean();
-            } else if (attr.name == sInputs) {
+            } else if (attr.name == libFlakeState.sInputs) {
                 input.overrides =
                     parseFlakeInputs(state, attr.value, attr.pos, lockRootAttrPath, flakeDir, false).first;
-            } else if (attr.name == sFollows) {
+            } else if (attr.name == libFlakeState.sFollows) {
                 expectType(state, nString, *attr.value, attr.pos);
                 auto follows(parseInputAttrPath(attr.value->string_view()));
                 follows.insert(follows.begin(), lockRootAttrPath.begin(), lockRootAttrPath.end());
@@ -188,7 +224,7 @@ static FlakeInput parseFlakeInput(
 
     if (attrs.count("type"))
         try {
-            input.ref = FlakeRef::fromAttrs(state.fetchSettings, attrs);
+            input.ref = FlakeRef::fromAttrs(attrs);
         } catch (Error & e) {
             e.addTrace(state.positions[pos], HintFmt("while evaluating flake input"));
             throw;
@@ -198,7 +234,7 @@ static FlakeInput parseFlakeInput(
         if (!attrs.empty())
             throw Error("unexpected flake input attribute '%s', at %s", attrs.begin()->first, state.positions[pos]);
         if (url)
-            input.ref = parseFlakeRef(state.fetchSettings, *url, {}, true, input.isFlake, true);
+            input.ref = parseFlakeRef(*url, {}, true, input.isFlake, true);
     }
 
     if (input.ref && input.follows)
@@ -246,7 +282,7 @@ static Flake readFlake(
     const InputAttrPath & lockRootAttrPath)
 {
     auto flakeDir = rootDir / CanonPath(resolvedRef.subdir);
-    auto flakePath = flakeDir / "flake.nix";
+    auto flakePath = flakeDir / "flake.nix"_filename;
 
     // NOTE evalFile forces vInfo to be an attrset because mustBeTrivial is true.
     Value vInfo;
@@ -264,18 +300,16 @@ static Flake readFlake(
         flake.description = description->value->string_view();
     }
 
-    auto sInputs = state.symbols.create("inputs");
+    auto & libFlakeState = state.getExtension(rLibFlakeState);
 
-    if (auto inputs = vInfo.attrs()->get(sInputs)) {
+    if (auto inputs = vInfo.attrs()->get(libFlakeState.sInputs)) {
         auto [flakeInputs, selfAttrs] =
             parseFlakeInputs(state, inputs->value, inputs->pos, lockRootAttrPath, flakeDir, true);
         flake.inputs = std::move(flakeInputs);
         flake.selfAttrs = std::move(selfAttrs);
     }
 
-    auto sOutputs = state.symbols.create("outputs");
-
-    if (auto outputs = vInfo.attrs()->get(sOutputs)) {
+    if (auto outputs = vInfo.attrs()->get(libFlakeState.sOutputs)) {
         expectType(state, nFunction, *outputs->value, outputs->pos);
 
         if (outputs->value->isLambda()) {
@@ -284,8 +318,7 @@ static Flake readFlake(
                     if (formal.name != state.s.self)
                         flake.inputs.emplace(
                             state.symbols[formal.name],
-                            FlakeInput{
-                                .ref = parseFlakeRef(state.fetchSettings, std::string(state.symbols[formal.name]))});
+                            FlakeInput{.ref = parseFlakeRef(std::string(state.symbols[formal.name]))});
                 }
             }
         }
@@ -293,9 +326,7 @@ static Flake readFlake(
     } else
         throw Error("flake '%s' lacks attribute 'outputs'", resolvedRef);
 
-    auto sNixConfig = state.symbols.create("nixConfig");
-
-    if (auto nixConfig = vInfo.attrs()->get(sNixConfig)) {
+    if (auto nixConfig = vInfo.attrs()->get(libFlakeState.sNixConfig)) {
         expectType(state, nAttrs, *nixConfig->value, nixConfig->pos);
 
         for (auto & setting : *nixConfig->value->attrs()) {
@@ -335,8 +366,8 @@ static Flake readFlake(
     }
 
     for (auto & attr : *vInfo.attrs()) {
-        if (attr.name != state.s.description && attr.name != sInputs && attr.name != sOutputs
-            && attr.name != sNixConfig)
+        if (attr.name != state.s.description && attr.name != libFlakeState.sInputs
+            && attr.name != libFlakeState.sOutputs && attr.name != libFlakeState.sNixConfig)
             throw Error(
                 "flake '%s' has an unsupported attribute '%s', at %s",
                 resolvedRef,
@@ -347,18 +378,28 @@ static Flake readFlake(
     return flake;
 }
 
-static FlakeRef applySelfAttrs(const FlakeRef & ref, const Flake & flake)
+/**
+ * Return `ref` with the `self` attributes of `flake` applied, or
+ * `std::nullopt` if `ref` already has them.
+ */
+static std::optional<FlakeRef> applySelfAttrs(const FlakeRef & ref, const Flake & flake)
 {
     auto newRef(ref);
+    bool changed = false;
 
     StringSet allowedAttrs{"submodules", "lfs"};
 
     for (auto & attr : flake.selfAttrs) {
         if (!allowedAttrs.contains(attr.first))
             throw Error("flake 'self' attribute '%s' is not supported", attr.first);
+        if (auto old = get(newRef.input.attrs, attr.first); old && *old == attr.second)
+            continue;
         newRef.input.attrs.insert_or_assign(attr.first, attr.second);
+        changed = true;
     }
 
+    if (!changed)
+        return std::nullopt;
     return newRef;
 }
 
@@ -382,14 +423,14 @@ static Flake getFlake(
     // Re-fetch the tree if necessary.
     auto newLockedRef = applySelfAttrs(lockedRef, flake);
 
-    if (lockedRef != newLockedRef) {
-        debug("refetching input '%s' due to self attribute", newLockedRef);
+    if (newLockedRef) {
+        debug("refetching input '%s' due to self attribute", *newLockedRef);
         // FIXME: need to remove attrs that are invalidated by the changed input attrs, such as 'narHash'.
-        newLockedRef.input.attrs.erase("narHash");
+        newLockedRef->input.attrs.erase("narHash");
         auto cachedInput2 = state.inputCache->getAccessor(
-            state.fetchSettings, *state.store, newLockedRef.input, fetchers::UseRegistries::No);
+            state.fetchSettings, *state.store, newLockedRef->input, fetchers::UseRegistries::No);
         cachedInput.accessor = cachedInput2.accessor;
-        lockedRef = FlakeRef(std::move(cachedInput2.lockedInput), newLockedRef.subdir);
+        lockedRef = FlakeRef(std::move(cachedInput2.lockedInput), newLockedRef->subdir);
     }
 
     auto rootDir = state.storePath(state.mountInput(lockedRef.input, originalRef.input, cachedInput.accessor));
@@ -571,8 +612,10 @@ LockedFlake lockFlake(
                     }
 
                     if (!input.ref)
-                        input.ref =
-                            FlakeRef::fromAttrs(state.fetchSettings, {{"type", "indirect"}, {"id", std::string(id)}});
+                        input.ref = FlakeRef::fromAttrs({
+                            {"type", "indirect"},
+                            {"id", std::string(id)},
+                        });
 
                     auto overriddenParentPath =
                         input.ref->input.isRelative()
@@ -906,30 +949,8 @@ LockedFlake
 lockFlake(const Settings & settings, EvalState & state, const SourcePath & flakeDir, const LockFlags & lockFlags)
 {
     /* We need a fake flakeref to put in the `Flake` struct, but it's not used for anything. */
-    auto fakeRef = parseFlakeRef(state.fetchSettings, "flake:get-flake");
+    auto fakeRef = parseFlakeRef("flake:get-flake");
     return lockFlake(settings, state, fakeRef, lockFlags, readFlake(state, fakeRef, fakeRef, fakeRef, flakeDir, {}));
-}
-
-static ref<SourceAccessor> makeInternalFS()
-{
-    auto internalFS = make_ref<MemorySourceAccessor>(MemorySourceAccessor{});
-    internalFS->setPathDisplay("«flakes-internal»", "");
-    internalFS->addFile(
-        CanonPath("call-flake.nix"),
-        {
-#embed "call-flake.nix"
-        });
-    return internalFS;
-}
-
-static auto internalFS = makeInternalFS();
-
-static Value * requireInternalFile(EvalState & state, CanonPath path)
-{
-    SourcePath p{internalFS, path};
-    auto v = state.allocValue();
-    state.evalFile(p, *v); // has caching
-    return v;
 }
 
 void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
@@ -938,12 +959,14 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
 
     auto [lockFileStr, keyMap] = lockedFlake.lockFile.to_string();
 
+    auto & libFlakeState = state.getExtension(rLibFlakeState);
+
     auto overrides = state.buildBindings(lockedFlake.nodePaths.size());
 
     for (auto & [node, sourcePath] : lockedFlake.nodePaths) {
         auto override = state.buildBindings(2);
 
-        auto & vSourceInfo = override.alloc(state.symbols.create("sourceInfo"));
+        auto & vSourceInfo = override.alloc(libFlakeState.sSourceInfo);
 
         auto lockedNode = node.dynamic_pointer_cast<const LockedNode>();
 
@@ -951,6 +974,7 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
 
         emitTreeAttrs(
             state,
+            noPos,
             storePath,
             lockedNode ? lockedNode->lockedRef.input : lockedFlake.flake.lockedRef.input,
             vSourceInfo,
@@ -960,14 +984,12 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
         auto key = keyMap.find(node);
         assert(key != keyMap.end());
 
-        override.alloc(state.symbols.create("dir")).mkString(CanonPath(subdir).rel(), state.mem);
+        override.alloc(libFlakeState.sDir).mkString(CanonPath(subdir).rel(), state.mem);
 
         overrides.alloc(state.symbols.create(key->second)).mkAttrs(override);
     }
 
     auto & vOverrides = state.allocValue()->mkAttrs(overrides);
-
-    Value * vCallFlake = requireInternalFile(state, CanonPath("call-flake.nix"));
 
     auto vLocks = state.allocValue();
     vLocks->mkString(lockFileStr, state.mem);
@@ -975,8 +997,7 @@ void callFlake(EvalState & state, const LockedFlake & lockedFlake, Value & vRes)
     auto vFetchFinalTree = get(state.internalPrimOps, "fetchFinalTree");
     assert(vFetchFinalTree);
 
-    Value * args[] = {vLocks, &vOverrides, *vFetchFinalTree};
-    state.callFunction(*vCallFlake, args, vRes, noPos);
+    state.callFunction(**libFlakeState.vCallFlake, std::to_array({vLocks, &vOverrides, *vFetchFinalTree}), vRes, noPos);
 }
 
 std::optional<Fingerprint> LockedFlake::getFingerprint(Store & store, const fetchers::Settings & fetchSettings) const

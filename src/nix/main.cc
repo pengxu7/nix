@@ -1,3 +1,4 @@
+#include "nix/util/json-utils.hh" // IWYU pragma: keep (partial specialization of adl_serialiser)
 #include "nix/cmd/common-eval-args.hh"
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/util/args/root.hh"
@@ -43,6 +44,8 @@
 
 #include "nix/util/strings.hh"
 
+#include <iostream>
+
 namespace nix {
 
 #ifndef _WIN32
@@ -85,8 +88,6 @@ static bool haveInternet()
     return true;
 #endif
 }
-
-std::string programPath;
 
 struct NixArgs : virtual MultiCommand, virtual MixCommonArgs, virtual RootArgs
 {
@@ -285,8 +286,7 @@ static void showHelp(std::vector<std::string> subcommand, NixArgs & toplevel)
     vDump->mkString(toplevel.dumpCli(), state.mem);
 
     auto vRes = state.allocValue();
-    Value * args[]{&state.getBuiltin("false"), vDump};
-    state.callFunction(*vGenerateManpage, args, *vRes, noPos);
+    state.callFunction(*vGenerateManpage, std::to_array({&state.getBuiltin("false"), vDump}), *vRes, noPos);
 
     auto attr = vRes->attrs()->get(state.symbols.create(mdName + ".md"));
     if (!attr)
@@ -373,8 +373,6 @@ static auto rCmdHelpStores = registerCommand<CmdHelpStores>("help-stores");
 
 void mainWrapped(int argc, char ** argv)
 {
-    savedArgv = argv;
-
     registerCrashHandler();
 
     /* The chroot helper needs to be run before any threads have been
@@ -385,6 +383,9 @@ void mainWrapped(int argc, char ** argv)
         return;
     }
 #endif
+
+    /* This must be called before Sentry since both initialize OpenSSL. */
+    initLibUtil();
 
     /* Set the build hook location
 
@@ -409,8 +410,7 @@ void mainWrapped(int argc, char ** argv)
 
     Finally f([] { logger->stop(); });
 
-    programPath = argv[0];
-    auto programName = std::string(baseNameOf(programPath));
+    auto programName = std::string(baseNameOf(argv[0]));
     auto extensionPos = programName.find_last_of(".");
     if (extensionPos != std::string::npos)
         programName.erase(extensionPos);
@@ -434,7 +434,7 @@ void mainWrapped(int argc, char ** argv)
     settings.verboseBuild = false;
 
     // If on a terminal, progress will be displayed via progress bars etc. (thus verbosity=notice)
-    if (nix::isTTY()) {
+    if (nix::isOutputARealTerminal(StandardOutputStream::Stderr)) {
         verbosity = lvlNotice;
     } else {
         verbosity = lvlInfo;
@@ -473,7 +473,7 @@ void mainWrapped(int argc, char ** argv)
             b["args"] = primOp->args;
             b["doc"] = trim(stripIndentation(*primOp->doc));
             if (primOp->experimentalFeature)
-                b["experimental-feature"] = primOp->experimentalFeature;
+                b["experimental-feature"] = *primOp->experimentalFeature;
             builtinsJson.emplace(state.symbols[builtin.name], std::move(b));
         }
         for (auto & [name, info] : state.constantInfos) {

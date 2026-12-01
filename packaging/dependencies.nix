@@ -1,9 +1,6 @@
 # These overrides are applied to the dependencies of the Nix components.
 
 {
-  # Flake inputs; used for sources
-  inputs,
-
   # The raw Nixpkgs, not affected by this scope
   pkgs,
 
@@ -16,20 +13,6 @@ in
 scope: {
   inherit stdenv;
 
-  mimalloc =
-    if lib.versionAtLeast pkgs.mimalloc.version "3.3.2" then
-      pkgs.mimalloc
-    else
-      pkgs.mimalloc.overrideAttrs rec {
-        version = "3.3.2";
-        src = pkgs.fetchFromGitHub {
-          owner = "microsoft";
-          repo = "mimalloc";
-          tag = "v${version}";
-          hash = "sha256-GZ37qQVDe9jgMb4Coe5oKvgaLTspZDlSkS5rdy1MfUU=";
-        };
-      };
-
   boehmgc =
     (pkgs.boehmgc.override {
       enableLargeConfig = true;
@@ -41,7 +24,7 @@ scope: {
         # small, run Nix with GC_PRINT_STATS=1 and look for messages
         # such as `Mark stack overflow`, `No room to copy back mark
         # stack`, and `Grew mark stack to ... frames`.
-        NIX_CFLAGS_COMPILE = "-DINITIAL_MARK_STACK_SIZE=1048576";
+        env.NIX_CFLAGS_COMPILE = "-DINITIAL_MARK_STACK_SIZE=1048576";
       });
 
   curl = pkgs.curl.override {
@@ -62,63 +45,30 @@ scope: {
       );
   };
 
-  # Force the s2n TLS backend in aws-c-io on macOS; Apple SecureTransport is not
-  # fork-safe and crashes daemon workers (NixOS/nix#15857). Override it across
-  # the whole aws-c-* stack so one aws-c-io is shared.
-  aws-crt-cpp =
-    if !stdenv.hostPlatform.isDarwin then
-      pkgs.aws-crt-cpp
-    else
-      let
-        aws-c-io = pkgs.aws-c-io.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [ ./aws-c-io-s2n-darwin.patch ];
-        });
-        aws-c-http = pkgs.aws-c-http.override { inherit aws-c-io; };
-        aws-c-auth = pkgs.aws-c-auth.override { inherit aws-c-io aws-c-http; };
-        aws-c-event-stream = pkgs.aws-c-event-stream.override { inherit aws-c-io; };
-        aws-c-mqtt = pkgs.aws-c-mqtt.override { inherit aws-c-io aws-c-http; };
-        aws-c-s3 = pkgs.aws-c-s3.override { inherit aws-c-io aws-c-http aws-c-auth; };
-      in
-      pkgs.aws-crt-cpp.override {
-        inherit
-          aws-c-io
-          aws-c-http
-          aws-c-auth
-          aws-c-event-stream
-          aws-c-mqtt
-          aws-c-s3
-          ;
+  # Boost 1.93 is still in beta, so Nixpkgs doesn't have it yet. This
+  # mirrors how Nixpkgs builds its `boostNNN` attributes: `b2` is built
+  # from the same source as the libraries.
+  #
+  boost193 = lib.fix (
+    self:
+    # TODO Before the next Nix release, upstream `boost193` (the final
+    # 1.93.0) to Nixpkgs and use `pkgs.boost193` instead of this.
+    pkgs.callPackage (pkgs.path + "/pkgs/development/libraries/boost/generic.nix") {
+      boost-build = pkgs.buildPackages.boost-build.override {
+        useBoost = self;
       };
-
-  sqlite =
-    if !stdenv.hostPlatform.isWindows then
-      pkgs.sqlite
-    else
-      pkgs.sqlite.overrideAttrs (prevAttrs: {
-        nativeBuildInputs = lib.filter (x: !(x.pname == "tcl")) prevAttrs.nativeBuildInputs or [ ];
-        configureFlags = (lib.filter (x: !(lib.hasPrefix "--with-tcl" x)) prevAttrs.configureFlags) ++ [
-          "--disable-tcl"
-        ];
-      });
-
-  libgit2 =
-    if lib.versionAtLeast pkgs.libgit2.version "1.9.4" then
-      pkgs.libgit2
-    else
-      # Grab newer libgit2.
-      pkgs.libgit2.overrideAttrs rec {
-        version = "1.9.4";
-        src = pkgs.fetchFromGitHub {
-          owner = "libgit2";
-          repo = "libgit2";
-          tag = "v${version}";
-          hash = "sha256-ZKUiz3pdFE2SKxh53X2oyr7hs32Njj5YVA0OXDXz7h0=";
-        };
+      version = "1.93.0";
+      src = pkgs.fetchurl {
+        url = "https://archives.boost.io/beta/1.93.0.beta1/source/boost_1_93_0_b1.tar.bz2";
+        # SHA256 from https://archives.boost.io/beta/1.93.0.beta1/source/boost_1_93_0_b1.tar.bz2.json
+        sha256 = "d195115f488cf1a30670a005967f28a933471f00151e4eef37b63e085f60528d";
       };
+    }
+  );
 
   # TODO Hack until https://github.com/NixOS/nixpkgs/issues/45462 is fixed.
   boost =
-    (pkgs.boost.override {
+    (scope.boost193.override {
       extraB2Args = [
         "--with-container"
         "--with-context"

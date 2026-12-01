@@ -3,6 +3,7 @@
 #include "nix/util/archive.hh"
 #include "nix/util/serialise.hh"
 #include "nix/util/source-accessor.hh"
+#include "nix/util/system-error.hh"
 
 #include <nlohmann/json.hpp>
 
@@ -77,28 +78,54 @@ struct CmdCatNar : StoreCommand, MixCat
 
     void run(ref<Store> store) override
     {
-        auto fd = openFileReadonly(narPath);
-        if (!fd)
-            throw NativeSysError("opening NAR file %s", PathFmt(narPath));
+        auto fd = valueOr(
+            openFileReadonly(narPath), NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening NAR file %s", PathFmt(narPath)));
         auto source = FdSource{fd.get()};
 
         struct CatRegularFileSink : NullFileSystemObjectSink
         {
-            CanonPath neededPath = CanonPath::root;
-            bool found = false;
+            CanonPath currentPath;
+            const CanonPath & neededPath;
+            bool & found;
 
-            void createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> crf) override
+            CatRegularFileSink(CanonPath currentPath, const CanonPath & neededPath, bool & found)
+                : currentPath(std::move(currentPath))
+                , neededPath(neededPath)
+                , found(found)
             {
-                struct : CreateRegularFileSink, FdSink
-                {
-                    void isExecutable() override {}
+            }
 
+            void createDirectory(DirectoryCreatedCallback callback) override
+            {
+                struct Dir : OnDirectory
+                {
+                    CatRegularFileSink & parent;
+
+                    Dir(CatRegularFileSink & parent)
+                        : parent(parent)
+                    {
+                    }
+
+                    void createChild(FilenameView name, ChildCreatedCallback callback) override
+                    {
+                        CatRegularFileSink childSink{parent.currentPath / name.str(), parent.neededPath, parent.found};
+                        callback(childSink);
+                    }
+                } dir{*this};
+
+                callback(dir);
+            }
+
+            void createRegularFile(bool isExecutable, RegularFileCreatedCallback crf) override
+            {
+                struct CRF : OnRegularFile, FdSink
+                {
                     void anchor() override {}
                 } crfSink;
 
                 crfSink.fd = INVALID_DESCRIPTOR;
 
-                if (path == neededPath) {
+                if (currentPath == neededPath) {
                     logger->stop();
                     crfSink.skipContents = false;
                     crfSink.fd = getStandardOutput();
@@ -109,13 +136,15 @@ struct CmdCatNar : StoreCommand, MixCat
 
                 crf(crfSink);
             }
-        } sink;
+        };
 
-        sink.neededPath = CanonPath(path);
+        bool found = false;
+        CanonPath neededPath{path};
+        CatRegularFileSink sink{CanonPath::root, neededPath, found};
         /* NOTE: We still parse the whole file to validate that it's a correct NAR. */
         parseDump(sink, source);
 
-        if (!sink.found)
+        if (!found)
             throw Error("NAR does not contain regular file '%1%'", path);
     }
 };

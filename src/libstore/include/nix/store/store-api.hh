@@ -14,6 +14,7 @@
 #include "nix/util/repair-flag.hh"
 #include "nix/store/store-dir-config.hh"
 #include "nix/store/store-reference.hh"
+#include "nix/store/substituter.hh"
 #include "nix/util/source-path.hh"
 
 #include <nlohmann/json_fwd.hpp>
@@ -27,8 +28,6 @@ namespace nix {
 
 MakeError(InvalidPath, Error);
 MakeError(Unsupported, Error);
-MakeError(SubstituteGone, Error);
-MakeError(SubstituterDisabled, Error);
 
 MakeError(InvalidStoreReference, Error);
 
@@ -37,11 +36,14 @@ struct Realisation;
 struct RealisedPath;
 struct DrvOutput;
 
-template<typename Inputs>
-struct DerivationT;
-struct FullInputs;
-using BasicDerivation = DerivationT<StorePathSet>;
-using Derivation = DerivationT<FullInputs>;
+namespace derivation {
+template<typename Inputs, typename Out>
+struct Derivation;
+struct Output;
+} // namespace derivation
+
+using BasicDerivation = derivation::Derivation<StorePathSet, derivation::Output>;
+using Derivation = derivation::Derivation<std::set<SingleDerivedPath>, derivation::Output>;
 
 struct SourceAccessor;
 struct NarInfoDiskCache;
@@ -51,8 +53,6 @@ class Store;
 typedef std::map<std::string, StorePath> OutputPathMap;
 
 enum CheckSigsFlag : bool { NoCheckSigs = false, CheckSigs = true };
-
-enum SubstituteFlag : bool { NoSubstitute = false, Substitute = true };
 
 enum BuildMode : uint8_t { bmNormal, bmRepair, bmCheck };
 
@@ -168,7 +168,7 @@ public:
     /**
      * A setting for the Nix store directory. Automatically canonicalises the
      * path and rejects the empty string. Stored as `std::string` because
-     * store directory are valid file paths on *some* OS, but not neccessarily the OS of this build of Nix.
+     * store directory are valid file paths on *some* OS, but not necessarily the OS of this build of Nix.
      *
      * (For example, consider `SSHStore` from Linux to Windows, or vice versa, the foreign path will not be a valid
      * `std::filesystem::path`.)
@@ -199,7 +199,7 @@ public:
     StoreDirSetting storeDir_;
 
     /**
-     * @pathType see FilePathType
+     * @param pathType see FilePathType
      */
     StoreConfigBase(const StoreReference::Params & params, FilePathType pathType);
 };
@@ -380,6 +380,8 @@ public:
     }
 };
 
+struct Activity;
+
 /**
  * A Store (client)
  *
@@ -444,9 +446,9 @@ protected:
 
     void invalidatePathInfoCacheFor(const StorePath & path);
 
-    // Note: this is a `ref` to avoid false sharing with immutable
+    // Note: this is a `shared_ptr` to avoid false sharing with immutable
     // bits of `Store`.
-    ref<SharedSync<LRUCache<StorePath, PathInfoCacheValue>>> pathInfoCache;
+    std::shared_ptr<SharedSync<LRUCache<StorePath, PathInfoCacheValue>>> pathInfoCache;
 
     std::shared_ptr<NarInfoDiskCache> diskCache;
 
@@ -497,7 +499,7 @@ public:
      * implements nix-copy-closure's --use-substitutes
      * flag.
      *
-     * @TODO suspicious to have a Store method that uses `getBuilder`.
+     * @todo suspicious to have a Store method that uses `getBuilder`.
      */
     void substitutePaths(const StorePathSet & paths);
 
@@ -747,12 +749,17 @@ public:
      * as this information is already present in the drv file, but necessary for
      * floating-ca derivations and their dependencies as there's no way to
      * retrieve this information otherwise.
+     *
+     * The method that does not perform signature checks is internal only, users should
+     * explicitly set the `checkSigs` argument to `NoCheckSigs`.
      */
-    virtual void registerDrvOutput(const Realisation & output) = 0;
+protected:
+    virtual void registerDrvOutputUnchecked(const Realisation & output) = 0;
 
+public:
     virtual void registerDrvOutput(const Realisation & output, CheckSigsFlag checkSigs)
     {
-        return registerDrvOutput(output);
+        return registerDrvOutputUnchecked(output);
     }
 
     /**
@@ -807,8 +814,17 @@ public:
      */
     virtual void addTempRoot(const StorePath & path)
     {
-        debug("not creating temporary root, store doesn't support GC");
+        addTempRoots({path});
     }
+
+    /**
+     * Add multiple store paths as temporary roots of the garbage collector.
+     * The roots disappears as soon as we exit.
+     *
+     * @warning If you need to add just one path, prefer to use addTempRoot.
+     * addTempRoots is implemented on best-effort basis and might be a no-op.
+     */
+    virtual void addTempRoots(const StorePathSet & paths);
 
     /**
      * @return a string representing information about the path that
@@ -860,7 +876,7 @@ public:
         auto accessor = getFSAccessor(path, requireValidPath);
         if (!accessor) {
             throw InvalidPath(
-                requireValidPath ? "path '%1%' is not a valid store path" : "store path '%1%' does not exist",
+                requireValidPath ? "path '%1%' is not a valid store path"_fmt : "store path '%1%' does not exist"_fmt,
                 printStorePath(path));
         }
         return ref<SourceAccessor>{accessor};
@@ -889,7 +905,7 @@ public:
      * Read a derivation, after ensuring its existence through
      * ensurePath().
      *
-     * @TODO suspicious to have a Store method that uses `getBuilder`.
+     * @todo suspicious to have a Store method that uses `getBuilder`.
      */
     Derivation derivationFromPath(const StorePath & drvPath);
 
@@ -946,25 +962,6 @@ public:
      */
     virtual StorePaths topoSortPaths(const StorePathSet & paths);
 
-    struct Stats
-    {
-        std::atomic<uint64_t> narInfoRead{0};
-        std::atomic<uint64_t> narInfoReadAverted{0};
-        std::atomic<uint64_t> narInfoMissing{0};
-        std::atomic<uint64_t> narInfoWrite{0};
-        std::atomic<uint64_t> pathInfoCacheSize{0};
-        std::atomic<uint64_t> narRead{0};
-        std::atomic<uint64_t> narReadBytes{0};
-        std::atomic<uint64_t> narReadCompressedBytes{0};
-        std::atomic<uint64_t> narWrite{0};
-        std::atomic<uint64_t> narWriteAverted{0};
-        std::atomic<uint64_t> narWriteBytes{0};
-        std::atomic<uint64_t> narWriteCompressedBytes{0};
-        std::atomic<uint64_t> narWriteCompressionTimeMs{0};
-    };
-
-    const Stats & getStats();
-
     /**
      * Computes the full closure of of a set of store-paths for e.g.
      * derivations that need this information for `exportReferencesGraph`.
@@ -984,7 +981,8 @@ public:
      */
     void clearPathInfoCache()
     {
-        pathInfoCache->lock()->clear();
+        if (pathInfoCache)
+            pathInfoCache->lock()->clear();
     }
 
     /**
@@ -1023,8 +1021,6 @@ public:
     }
 
 protected:
-
-    Stats stats;
 
     /**
      * Helper for methods that are not unsupported: this is used for

@@ -5,6 +5,7 @@
 #include "nix/util/canon-path.hh"
 #include "nix/util/strings-inline.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/logging.hh"
 
 #include <boost/url.hpp>
 
@@ -231,29 +232,13 @@ try {
         throw BadURL("'%s' is not a valid URL: %s", base.to_string(), e.code().message());
     }
 
-    boost::urls::url_view url;
     try {
-        url = urlS;
-        resolved.resolve(url).value();
+        resolved.resolve(boost::urls::url_view{urlS}).value();
     } catch (boost::system::system_error & e) {
         throw BadURL("'%s' is not a valid URL: %s", urlS, e.code().message());
     }
 
-    auto ret = fromBoostUrlView(resolved, /*lenient=*/false);
-
-    /* Hack: Boost `url_view` supports Zone IDs, but `url` does not.
-       Just manually take the authority from the original URL to work
-       around it. See https://github.com/boostorg/url/issues/919 for
-       details. */
-    if (!url.has_authority()) {
-        ret.authority = base.authority;
-    }
-
-    /* Hack, work around fragment of base URL improperly being preserved
-       https://github.com/boostorg/url/issues/920 */
-    ret.fragment = url.has_fragment() ? std::string{url.fragment()} : "";
-
-    return ret;
+    return fromBoostUrlView(resolved, /*lenient=*/false);
 } catch (BadURL & e) {
     e.addTrace({}, "while resolving possibly-relative url '%s' against base URL '%s'", urlS, base);
     throw;
@@ -299,8 +284,8 @@ try {
     throw BadURL("invalid URI query '%s': %s", query, e.code().message());
 }
 
-const static std::string allowedInQuery = ":@/?";
-const static std::string allowedInPath = ":@";
+static const std::string allowedInQuery = ":@/?";
+static const std::string allowedInPath = ":@";
 
 std::string encodeUrlPath(std::span<const std::string> urlPath)
 {
@@ -713,7 +698,7 @@ ParsedURL fixGitURL(std::string url)
 // https://www.rfc-editor.org/rfc/rfc3986#section-3.1
 bool isValidSchemeName(std::string_view s)
 {
-    const static std::string schemeNameRegex = "(?:[a-z][a-z0-9+.-]*)";
+    static const std::string schemeNameRegex = "(?:[a-z][a-z0-9+.-]*)";
     static std::regex regex(schemeNameRegex, std::regex::ECMAScript);
 
     return std::regex_match(s.begin(), s.end(), regex, std::regex_constants::match_default);

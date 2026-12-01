@@ -17,6 +17,8 @@ void RestrictedPathError::anchor() {}
 
 void SymlinkNotAllowed::anchor() {}
 
+void SymlinkResolutionTooDeep::anchor() {}
+
 static std::atomic<size_t> nextNumber{0};
 
 bool SourceAccessor::Stat::isNotNARSerialisable()
@@ -116,11 +118,14 @@ CanonPath SourceAccessor::resolveSymlinks(const CanonPath & path, SymlinkResolut
             if (!res.isRoot())
                 res.pop();
         } else {
-            res.push(c);
+            /* Not empty, `.` or `..`, which are handled above, and with no
+               `/`, which the components are split on; and no file names
+               (and so no symlink targets they came from) contain NUL. */
+            res.push(FilenameView::fromStringUnchecked(c));
             if (mode == SymlinkResolution::Full || !todo.empty()) {
                 if (auto st = maybeLstat(res); st && st->type == SourceAccessor::tSymlink) {
                     if (!linksAllowed--)
-                        throw Error("infinite symlink recursion in path '%s'", showPath(path));
+                        throw SymlinkResolutionTooDeep(path, "infinite symlink recursion in path '%s'", showPath(path));
                     auto target = readLink(res);
                     if (std::filesystem::path(target).is_absolute()) {
                         res = CanonPath::root;

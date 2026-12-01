@@ -1,8 +1,12 @@
 #pragma once
 
 #include <filesystem>
+#include <variant>
 
 #include "nix/util/canon-path.hh"
+#include "nix/util/filename.hh"
+#include "nix/util/fmt.hh"
+#include "nix/util/os-canon-path.hh"
 #include "nix/util/fun.hh"
 #include "nix/util/hash.hh"
 #include "nix/util/ref.hh"
@@ -144,7 +148,7 @@ public:
 
     typedef std::optional<Type> DirEntry;
 
-    typedef std::map<std::string, DirEntry> DirEntries;
+    typedef std::map<Filename, DirEntry, std::less<>> DirEntries;
 
     /**
      * @note Like `readFile`, this method should *not* follow symlinks.
@@ -152,7 +156,7 @@ public:
     virtual DirEntries readDirectory(const CanonPath & path) = 0;
 
     /**
-     * Variation of readDirectory that receives a SourceAccessor possibly scoped to \ref dirPath.
+     * Variation of readDirectory that receives a SourceAccessor possibly scoped to @p dirPath.
      * Primary meant for recursive traversal functions that would benefit from *at-style syscalls
      * relative to a particular directory.
      *
@@ -169,7 +173,17 @@ public:
 
     virtual std::string readLink(const CanonPath & path) = 0;
 
-    virtual void dumpPath(const CanonPath & path, Sink & sink, PathFilter & filter = defaultPathFilter);
+    /**
+     * Dump @p path as a NAR, using the `use-case-hack` setting.
+     */
+    void dumpPath(const CanonPath & path, Sink & sink, PathFilter & filter = defaultPathFilter);
+
+    /**
+     * Like the other `dumpPath`, but saying whether to undo the case
+     * hack, removing its suffixes from file names, rather than using the
+     * `use-case-hack` setting.
+     */
+    virtual void dumpPath(const CanonPath & path, Sink & sink, PathFilter & filter, bool useCaseHack);
 
     Hash
     hashPath(const CanonPath & path, PathFilter & filter = defaultPathFilter, HashAlgorithm ha = HashAlgorithm::SHA256);
@@ -196,6 +210,14 @@ public:
 
     void setPathDisplay(std::string displayPrefix, std::string displaySuffix = "");
 
+    /**
+     * @brief Render a human-readable representation of the accessor + path beneath it.
+     *
+     * @warning The output from this function is not considered stable and
+     * is primarily useful for error messages. In libexpr, we still have a single
+     * filesystem root (modulo builtin <nix/...> filesystem root). Prefer to render
+     * paths there directly from CanonPath when paths reside in the global root filesystem.
+     */
     virtual std::string showPath(const CanonPath & path);
 
     /**
@@ -253,7 +275,7 @@ public:
 /**
  * Return a source accessor that contains only an empty root directory.
  */
-ref<SourceAccessor> makeEmptySourceAccessor();
+ref<SourceAccessor> makeEmptyDirectorySourceAccessor();
 
 /**
  * Exception thrown when accessing a filtered path (see
@@ -266,7 +288,11 @@ class SymlinkNotAllowed final : public CloneableError<SymlinkNotAllowed, Error>
     void anchor() override;
 
 public:
-    CanonPath path;
+    /**
+     * Either a portable path, or an OS-native canonical *relative* path
+     * (relative to whichever directory handle the operation started from).
+     */
+    std::variant<CanonPath, OsCanonPath> path;
 
     SymlinkNotAllowed(CanonPath path)
         : CloneableError("relative path '%s' points to a symlink, which is not allowed", path.rel())
@@ -275,28 +301,113 @@ public:
     }
 
     template<typename... Args>
-    SymlinkNotAllowed(CanonPath path, const std::string & fs, Args &&... args)
-        : CloneableError(fs, std::forward<Args>(args)...)
+    SymlinkNotAllowed(CanonPath path, FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(fs, args...)
+        , path(std::move(path))
+    {
+    }
+
+    SymlinkNotAllowed(OsCanonPath path)
+        : CloneableError("relative path %s points to a symlink, which is not allowed", PathFmt(path.path()))
+        , path(std::move(path))
+    {
+    }
+
+    template<typename... Args>
+    SymlinkNotAllowed(OsCanonPath path, FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(fs, args...)
         , path(std::move(path))
     {
     }
 };
 
 /**
- * Return an accessor for the root filesystem.
+ * Thrown when symlink resolution exceeds the maximum depth, indicating
+ * either infinite recursion or an excessively long symlink chain.
  */
-ref<SourceAccessor> getFSSourceAccessor();
+class SymlinkResolutionTooDeep final : public CloneableError<SymlinkResolutionTooDeep, Error>
+{
+    void anchor() override;
+
+public:
+    /**
+     * Either a portable path, or an OS-native path on the host file
+     * system, depending on what was being resolved.
+     */
+    std::variant<CanonPath, std::filesystem::path> path;
+
+    template<typename... Args>
+    SymlinkResolutionTooDeep(CanonPath path, FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(fs, args...)
+        , path(std::move(path))
+    {
+    }
+
+    template<typename... Args>
+    SymlinkResolutionTooDeep(std::filesystem::path path, FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(fs, args...)
+        , path(std::move(path))
+    {
+    }
+};
 
 /**
- * Construct an accessor for the filesystem rooted at `root`. Note
- * that it is not possible to escape `root` by appending `..` path
- * elements, and that absolute symlinks are resolved relative to
- * `root`.
- *
- * Symlinks in parents of `root` are resolved. Final symlink is not.
+ * Optional parameters for `makeFSSourceAccessor`.
  */
-ref<SourceAccessor> makeFSSourceAccessor(
-    std::filesystem::path root, bool trackLastModified = false, FinalSymlink finalSymlink = FinalSymlink::DontFollow);
+struct MakeFSSourceAccessorParams
+{
+    /**
+     * Whether to keep track of the latest modification time of the
+     * files read, for `SourceAccessor::getLastModified`.
+     */
+    bool trackLastModified = false;
+
+    /**
+     * Whether the final symlink path component is resolved or opened
+     * itself. Note that regular POSIX semantics of trailing `/` applies
+     * regardless of this parameter.
+     */
+    FinalSymlink finalSymlink = FinalSymlink::DontFollow;
+
+    /**
+     * Whether the root must be an absolute path. If not, a relative one
+     * is made absolute against the current directory, once, when the
+     * accessor is made.
+     */
+    bool requireAbsolute = true;
+};
+
+/**
+ * @brief Construct an accessor for the filesystem rooted at @p root.
+ *
+ * Note that it is not possible to escape @p root by appending `..` path
+ * elements, and that absolute symlinks are resolved relative to
+ * @p root.
+ *
+ * Symlinks in parents of `root` are always resolved.
+ *
+ * @param root Path to file/tree to open.
+ */
+ref<SourceAccessor> makeFSSourceAccessor(std::filesystem::path root, MakeFSSourceAccessorParams params = {});
+
+/**
+ * Like `makeFSSourceAccessor`, but if opening @p root fails with an
+ * `Error`, return an accessor that rethrows that error on use, rather
+ * than throwing now.
+ *
+ * This is especially useful when trying to retrofit better TOCTOU
+ * discipline on code that expects to do the file IO at the last moment,
+ * and only handle the errors then.
+ *
+ * If there is nothing at @p root (including when one of its parents is
+ * not a directory), its root does not exist: `pathExists` is false and
+ * `maybeLstat` is `std::nullopt`. Any other use rethrows the error, as
+ * does every use for any other error.
+ *
+ * Making @p root absolute (when `requireAbsolute` is false) still throws
+ * now.
+ */
+ref<SourceAccessor> makeFSSourceAccessorOrError(std::filesystem::path root, MakeFSSourceAccessorParams params = {});
 
 /**
  * Construct an accessor that presents a "union" view of a vector of

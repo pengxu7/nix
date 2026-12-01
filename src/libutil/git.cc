@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <algorithm>
+#include <charconv>
 #include <regex>
 #include <strings.h> // for strcasecmp
 
@@ -9,21 +10,9 @@
 
 #include "nix/util/git.hh"
 #include "nix/util/serialise.hh"
+#include "nix/util/util.hh"
 
 namespace nix::git {
-
-std::optional<Mode> decodeMode(RawMode m)
-{
-    switch (m) {
-    case (RawMode) Mode::Directory:
-    case (RawMode) Mode::Executable:
-    case (RawMode) Mode::Regular:
-    case (RawMode) Mode::Symlink:
-        return (Mode) m;
-    default:
-        return std::nullopt;
-    }
-}
 
 static std::string getStringUntil(Source & source, char byte)
 {
@@ -45,78 +34,36 @@ static std::string getString(Source & source, int n)
     return v;
 }
 
-void parseBlob(
-    FileSystemObjectSink & sink,
-    const CanonPath & sinkPath,
-    Source & source,
-    BlobMode blobMode,
-    const ExperimentalFeatureSettings & xpSettings)
+uint64_t parseBlob(Source & source)
 {
-    xpSettings.require(Xp::GitHashing);
-
-    const unsigned long long size = std::stoi(getStringUntil(source, 0));
-
-    auto doRegularFile = [&](bool executable) {
-        sink.createRegularFile(sinkPath, [&](auto & crf) {
-            if (executable)
-                crf.isExecutable();
-
-            crf.preallocateContents(size);
-
-            source.drainInto(crf, size);
-        });
-    };
-
-    switch (blobMode) {
-
-    case BlobMode::Regular:
-        doRegularFile(false);
-        break;
-
-    case BlobMode::Executable:
-        doRegularFile(true);
-        break;
-
-    case BlobMode::Symlink: {
-        std::string target;
-        target.resize(size, '0');
-        target.reserve(size);
-        for (size_t n = 0; n < target.size();) {
-            checkInterrupt();
-            n += source.read(const_cast<char *>(target.c_str()) + n, target.size() - n);
-        }
-
-        sink.createSymlink(sinkPath, target);
-        break;
-    }
-
-    default:
-        assert(false);
-    }
+    auto sizeStr = getStringUntil(source, 0);
+    auto size = string2Int<uint64_t>(sizeStr);
+    if (!size)
+        throw Error("invalid blob size '%s'", sizeStr);
+    return *size;
 }
 
-void parseTree(
-    FileSystemObjectSink & sink,
-    const CanonPath & sinkPath,
-    Source & source,
-    HashAlgorithm hashAlgo,
-    fun<SinkHook> hook,
-    const ExperimentalFeatureSettings & xpSettings)
+void parseTree(merkle::DirectorySink & sink, Source & source, HashAlgorithm hashAlgo)
 {
-    const unsigned long long size = std::stoi(getStringUntil(source, 0));
-    unsigned long long left = size;
-
-    sink.createDirectory(sinkPath);
+    auto sizeStr = getStringUntil(source, 0);
+    auto leftOpt = string2Int<uint64_t>(sizeStr);
+    if (!leftOpt)
+        throw Error("invalid tree size '%s'", sizeStr);
+    auto left = *leftOpt;
 
     while (left) {
         std::string perms = getStringUntil(source, ' ');
         left -= perms.size();
         left -= 1;
 
-        RawMode rawMode = std::stoi(perms, 0, 8);
+        /* Not `string2Int`, which is decimal-only; these are octal. */
+        RawMode rawMode;
+        auto [ptr, ec] = std::from_chars(perms.data(), perms.data() + perms.size(), rawMode, 8);
+        if (ec != std::errc{})
+            throw Error("invalid Git permission: %s", perms);
         auto modeOpt = decodeMode(rawMode);
         if (!modeOpt)
-            throw Error("Unknown Git permission: %o", rawMode);
+            throw Error("unknown Git permission: %o", rawMode);
         auto mode = std::move(*modeOpt);
 
         std::string name = getStringUntil(source, '\0');
@@ -124,7 +71,7 @@ void parseTree(
         left -= 1;
 
         const auto hashSize = regularHashSize(hashAlgo);
-        std::string hashs = getString(source, hashSize);
+        std::string hashStr = getString(source, hashSize);
         left -= hashSize;
 
         if (!(hashAlgo == HashAlgorithm::SHA1 || hashAlgo == HashAlgorithm::SHA256)) {
@@ -132,21 +79,16 @@ void parseTree(
         }
 
         Hash hash(hashAlgo);
-        std::copy(hashs.begin(), hashs.end(), hash.hash);
+        std::copy(hashStr.begin(), hashStr.end(), hash.hash);
 
-        hook(
-            CanonPath{name},
-            TreeEntry{
-                .mode = mode,
-                .hash = hash,
-            });
+        /* Checked, since a crafted tree object could have names that Git
+           itself would reject. */
+        sink.insertChild(FilenameView::fromStringThrowing(name), TreeEntry{.mode = mode, .hash = hash});
     }
 }
 
-ObjectType parseObjectType(Source & source, const ExperimentalFeatureSettings & xpSettings)
+ObjectType parseObjectType(Source & source)
 {
-    xpSettings.require(Xp::GitHashing);
-
     auto type = getString(source, 5);
 
     if (type == "blob ") {
@@ -155,31 +97,6 @@ ObjectType parseObjectType(Source & source, const ExperimentalFeatureSettings & 
         return ObjectType::Tree;
     } else
         throw Error("input doesn't look like a Git object");
-}
-
-void parse(
-    FileSystemObjectSink & sink,
-    const CanonPath & sinkPath,
-    Source & source,
-    BlobMode rootModeIfBlob,
-    HashAlgorithm hashAlgo,
-    fun<SinkHook> hook,
-    const ExperimentalFeatureSettings & xpSettings)
-{
-    xpSettings.require(Xp::GitHashing);
-
-    auto type = parseObjectType(source, xpSettings);
-
-    switch (type) {
-    case ObjectType::Blob:
-        parseBlob(sink, sinkPath, source, rootModeIfBlob, xpSettings);
-        break;
-    case ObjectType::Tree:
-        parseTree(sink, sinkPath, source, hashAlgo, hook, xpSettings);
-        break;
-    default:
-        assert(false);
-    };
 }
 
 std::optional<Mode> convertMode(SourceAccessor::Type type)
@@ -202,42 +119,14 @@ std::optional<Mode> convertMode(SourceAccessor::Type type)
     }
 }
 
-void restore(FileSystemObjectSink & sink, Source & source, HashAlgorithm hashAlgo, fun<RestoreHook> hook)
+void dumpBlobPrefix(uint64_t size, Sink & sink)
 {
-    parse(sink, CanonPath::root, source, BlobMode::Regular, hashAlgo, [&](CanonPath name, TreeEntry entry) {
-        auto [accessor, from] = hook(entry.hash);
-        auto stat = accessor->lstat(from);
-        auto gotOpt = convertMode(stat.type);
-        if (!gotOpt)
-            throw Error(
-                "file '%s' (git hash %s) has an unsupported type",
-                from,
-                entry.hash.to_string(HashFormat::Base16, false));
-        auto & got = *gotOpt;
-        if (got != entry.mode)
-            throw Error(
-                "git mode of file '%s' (git hash %s) is %o but expected %o",
-                from,
-                entry.hash.to_string(HashFormat::Base16, false),
-                (RawMode) got,
-                (RawMode) entry.mode);
-        copyRecursive(*accessor, from, sink, name);
-    });
-}
-
-void dumpBlobPrefix(uint64_t size, Sink & sink, const ExperimentalFeatureSettings & xpSettings)
-{
-    using namespace std::string_literals;
-    xpSettings.require(Xp::GitHashing);
-    auto s = fmt("blob %d\0"s, std::to_string(size));
+    auto s = fmt("blob %d\0", std::to_string(size));
     sink(s);
 }
 
-void dumpTree(const Tree & entries, Sink & sink, const ExperimentalFeatureSettings & xpSettings)
+void dumpTree(const Tree & entries, Sink & sink)
 {
-    using namespace std::string_literals;
-    xpSettings.require(Xp::GitHashing);
-
     std::string v1;
 
     for (auto & [name, entry] : entries) {
@@ -247,30 +136,25 @@ void dumpTree(const Tree & entries, Sink & sink, const ExperimentalFeatureSettin
             assert(name2.back() == '/');
             name2.pop_back();
         }
-        v1 += fmt("%o %s\0"s, static_cast<RawMode>(entry.mode), name2);
+        v1 += fmt("%o %s\0", static_cast<RawMode>(entry.mode), name2);
         std::copy(entry.hash.hash, entry.hash.hash + entry.hash.hashSize, std::back_inserter(v1));
     }
 
     {
-        auto s = fmt("tree %d\0"s, v1.size());
+        auto s = fmt("tree %d\0", v1.size());
         sink(s);
     }
 
     sink(v1);
 }
 
-Mode dump(
-    const SourcePath & path,
-    Sink & sink,
-    fun<DumpHook> hook,
-    PathFilter & filter,
-    const ExperimentalFeatureSettings & xpSettings)
+Mode dump(const SourcePath & path, Sink & sink, fun<DumpHook> hook, PathFilter & filter)
 {
     auto st = path.lstat();
 
     switch (st.type) {
     case SourceAccessor::tRegular: {
-        path.readFile(sink, [&](uint64_t size) { dumpBlobPrefix(size, sink, xpSettings); });
+        path.readFile(sink, [&](uint64_t size) { dumpBlobPrefix(size, sink); });
         return st.isExecutable ? Mode::Executable : Mode::Regular;
     }
 
@@ -283,19 +167,19 @@ Mode dump(
 
             auto entry = hook(child);
 
-            auto name2 = name;
+            auto name2 = name.str();
             if (entry.mode == Mode::Directory)
                 name2 += "/";
 
             entries.insert_or_assign(std::move(name2), std::move(entry));
         }
-        dumpTree(entries, sink, xpSettings);
+        dumpTree(entries, sink);
         return Mode::Directory;
     }
 
     case SourceAccessor::tSymlink: {
         auto target = path.readLink();
-        dumpBlobPrefix(target.size(), sink, xpSettings);
+        dumpBlobPrefix(target.size(), sink);
         sink(target);
         return Mode::Symlink;
     }
@@ -327,7 +211,7 @@ TreeEntry dumpHash(HashAlgorithm ha, const SourcePath & path, PathFilter & filte
 
 std::optional<LsRemoteRefLine> parseLsRemoteLine(std::string_view line)
 {
-    const static std::regex line_regex("^(ref: *)?([^\\s]+)(?:\\t+(.*))?$");
+    static const std::regex line_regex("^(ref: *)?([^\\s]+)(?:\\t+(.*))?$");
     std::match_results<std::string_view::const_iterator> match;
     if (!std::regex_match(line.cbegin(), line.cend(), match, line_regex))
         return std::nullopt;

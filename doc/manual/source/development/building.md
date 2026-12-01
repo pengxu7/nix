@@ -38,7 +38,8 @@ $ nix-shell --attr devShells.x86_64-linux.native-clangStdenv
 To build Nix itself in this shell:
 
 ```console
-[nix-shell]$ out="$(pwd)/outputs/out" dev=$out debug=$out mesonFlags+=" --prefix=${out}"
+[nix-shell]$ out="$(pwd)/outputs/out" dev=$out debug=$out
+[nix-shell]$ appendToVar mesonFlags "--prefix=${out}"
 [nix-shell]$ dontAddPrefix=1 configurePhase
 [nix-shell]$ buildPhase
 ```
@@ -130,12 +131,13 @@ Nix can be built for various platforms, as specified in [`flake.nix`]:
 [`flake.nix`]: https://github.com/nixos/nix/blob/master/flake.nix
 
 - `x86_64-linux`
-- `x86_64-darwin`
 - `i686-linux`
 - `aarch64-linux`
 - `aarch64-darwin`
 - `armv6l-linux`
 - `armv7l-linux`
+- `powerpc64-linux` (ELFv1 ABI)
+- `powerpc64le-linux`
 - `riscv64-linux`
 
 In order to build Nix for a different platform than the one you're currently
@@ -162,6 +164,8 @@ $ nix build .#packages.aarch64-linux.default
 Cross-compiled builds are available for:
 - `armv6l-linux`
 - `armv7l-linux`
+- `powerpc64-linux` (ELFv1 ABI)
+- `powerpc64le-linux`
 - `riscv64-linux`
 Add more [system types](#system-type) to `crossSystems` in `flake.nix` to bootstrap Nix on unsupported platforms.
 

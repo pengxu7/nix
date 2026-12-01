@@ -4,6 +4,7 @@
 #include "nix/store/store-api.hh"
 #include "nix/fetchers/fetchers.hh"
 #include "nix/fetchers/registry.hh"
+#include "nix/util/file-system.hh"
 
 namespace nix {
 
@@ -25,24 +26,20 @@ public:
         });
     }
 
-    std::shared_ptr<fetchers::Registry> getRegistry()
+    ref<fetchers::Registry> getRegistry()
     {
-        if (registry)
-            return registry;
-        if (registry_path.empty()) {
-            registry = fetchers::getUserRegistry(fetchSettings);
-        } else {
-            registry = fetchers::getCustomRegistry(fetchSettings, registry_path);
-        }
-        return registry;
+        if (!registry)
+            registry = registry_path.empty() ? fetchers::getUserRegistry(fetchSettings)
+                                             : fetchers::getCustomRegistry(fetchSettings, registry_path);
+        return ref{registry};
     }
 
     std::filesystem::path getRegistryPath()
     {
         if (registry_path.empty()) {
-            return fetchers::getUserRegistryPath().string();
+            return fetchers::getUserRegistryPath();
         } else {
-            return registry_path;
+            return absPath(registry_path);
         }
     }
 };
@@ -107,8 +104,8 @@ struct CmdRegistryAdd : MixEvalArgs, Command, RegistryCommand
 
     void run() override
     {
-        auto fromRef = parseFlakeRef(fetchSettings, fromUrl);
-        auto toRef = parseFlakeRef(fetchSettings, toUrl);
+        auto fromRef = parseFlakeRef(fromUrl);
+        auto toRef = parseFlakeRef(toUrl);
         auto registry = getRegistry();
         fetchers::Attrs extraAttrs;
         if (toRef.subdir != "")
@@ -143,7 +140,7 @@ struct CmdRegistryRemove : RegistryCommand, Command
     void run() override
     {
         auto registry = getRegistry();
-        registry->remove(parseFlakeRef(fetchSettings, url).input);
+        registry->remove(parseFlakeRef(url).input);
         registry->write(getRegistryPath().string());
     }
 };
@@ -184,8 +181,8 @@ struct CmdRegistryPin : RegistryCommand, EvalCommand
         if (locked.empty())
             locked = url;
         auto registry = getRegistry();
-        auto ref = parseFlakeRef(fetchSettings, url);
-        auto lockedRef = parseFlakeRef(fetchSettings, locked);
+        auto ref = parseFlakeRef(url);
+        auto lockedRef = parseFlakeRef(locked);
         auto resolvedInput = lockedRef.resolve(fetchSettings, *store).input;
         auto resolved = resolvedInput.getAccessor(fetchSettings, *store).second;
         if (!resolved.isLocked(fetchSettings))
@@ -226,7 +223,7 @@ struct CmdRegistryResolve : StoreCommand
     void run(nix::ref<nix::Store> store) override
     {
         for (auto & url : urls) {
-            auto ref = parseFlakeRef(fetchSettings, url);
+            auto ref = parseFlakeRef(url);
             auto resolved = ref.resolve(fetchSettings, *store);
             logger->cout("%s", resolved.to_string());
         }

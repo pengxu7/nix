@@ -2,6 +2,8 @@
 #include "nix/util/archive.hh"
 #include "nix/util/git.hh"
 #include "nix/util/source-path.hh"
+#include "nix/util/fs-sink.hh"
+#include "nix/util/system-error.hh"
 
 namespace nix {
 
@@ -75,14 +77,15 @@ void dumpPath(const SourcePath & path, Sink & sink, FileSerialisationMethod meth
     }
 }
 
-void restorePath(const std::filesystem::path & path, Source & source, FileSerialisationMethod method, bool startFsync)
+void restorePath(FileSystemObjectSink & sink, Source & source, FileSerialisationMethod method)
 {
     switch (method) {
     case FileSerialisationMethod::Flat:
-        writeFile(path, source, 0666, startFsync ? FsSync::Yes : FsSync::No, FinalSymlink::DontFollow);
+        sink.createRegularFile(
+            /*isExecutable=*/false, [&](FileSystemObjectSink::OnRegularFile & crf) { source.drainInto(crf); });
         break;
     case FileSerialisationMethod::NixArchive:
-        restorePath(path, source, startFsync);
+        parseDump(sink, source);
         break;
     }
 }

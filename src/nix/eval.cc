@@ -5,6 +5,9 @@
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/value-to-json.hh"
+#include "nix/util/archive.hh"
+#include "nix/util/fs-sink.hh"
+#include "nix/util/system-error.hh"
 
 #include <nlohmann/json.hpp>
 
@@ -64,7 +67,7 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
 
         auto state = getEvalState();
 
-        auto [v, pos] = installable->toValue(*state);
+        auto [v, pos] = installable->toValue(*state, AutoCall::No);
         NixStringContext context;
 
         if (apply) {
@@ -78,34 +81,45 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         if (writeTo) {
             logger->stop();
 
-            if (pathExists(*writeTo))
-                throw Error("path '%s' already exists", writeTo->string());
+            /* `RestoreSink` creates everything relative to descriptors,
+               refusing to overwrite anything or follow symlinks. As with
+               POSIX, it takes a trailing separator (e.g. `out/`) to mean
+               that the destination must be a directory. */
+            auto restoreSink = RestoreSink::forPath(*writeTo, /*startFsync=*/false);
 
-            [&](this const auto & recurse, Value & v, const PosIdx pos, const std::filesystem::path & path) -> void {
+            [&](this const auto & recurse, FileSystemObjectSink & sink, Value & v, const PosIdx pos, size_t depth)
+                -> void {
+                /* Bound the recursion, and only write what could also be
+                   dumped as a NAR. */
+                if (depth >= narMaxDepth)
+                    throw Error("attribute set nesting exceeds maximum depth of %d", narMaxDepth);
                 state->forceValue(v, pos);
                 if (v.type() == nString) {
                     copyContext(v, context);
-                    writeFile(path, v.string_view());
+                    sink.createRegularFile(
+                        /*isExecutable=*/false,
+                        [&](FileSystemObjectSink::OnRegularFile & crf) { crf(v.string_view()); });
                 } else if (v.type() == nAttrs) {
-                    [[maybe_unused]] bool directoryCreated = std::filesystem::create_directory(path);
-                    // Directory should not already exist
-                    assert(directoryCreated);
-                    for (auto & attr : *v.attrs()) {
-                        std::string_view name = state->symbols[attr.name];
-                        try {
-                            if (name == "." || name == "..")
-                                throw Error("invalid file name '%s'", name);
-                            recurse(*attr.value, attr.pos, path / name);
-                        } catch (Error & e) {
-                            e.addTrace(
-                                state->positions[attr.pos], HintFmt("while evaluating the attribute '%s'", name));
-                            throw;
+                    sink.createDirectory([&](FileSystemObjectSink::OnDirectory & dirSink) {
+                        for (auto & attr : *v.attrs()) {
+                            std::string_view name = state->symbols[attr.name];
+                            try {
+                                /* Each name must be a single path component. */
+                                dirSink.createChild(
+                                    FilenameView::fromStringThrowing(name), [&](FileSystemObjectSink & childSink) {
+                                        recurse(childSink, *attr.value, attr.pos, depth + 1);
+                                    });
+                            } catch (Error & e) {
+                                e.addTrace(
+                                    state->positions[attr.pos], HintFmt("while evaluating the attribute '%s'", name));
+                                throw;
+                            }
                         }
-                    }
+                    });
                 } else
                     state->error<TypeError>("value at '%s' is not a string or an attribute set", state->positions[pos])
                         .debugThrow();
-            }(*v, pos, *writeTo);
+            }(restoreSink, *v, pos, 0);
         }
 
         else if (raw) {

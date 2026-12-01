@@ -1,3 +1,4 @@
+#include "nix/util/json-utils.hh"
 #include "nix/cmd/command.hh"
 #include "nix/cmd/installable-flake.hh"
 #include "nix/main/common-args.hh"
@@ -156,8 +157,8 @@ struct ProfileManifest
                 }
                 if (e.value(sUrl, "") != "") {
                     element.source = ProfileElementSource{
-                        parseFlakeRef(fetchSettings, e[sOriginalUrl]),
-                        parseFlakeRef(fetchSettings, e[sUrl]),
+                        parseFlakeRef(getString(e[sOriginalUrl])),
+                        parseFlakeRef(getString(e[sUrl])),
                         e["attrPath"],
                         e["outputs"].get<ExtendedOutputsSpec>()};
                 }
@@ -235,8 +236,6 @@ struct ProfileManifest
 
     StorePath build(ref<Store> store)
     {
-        auto tempDir = createTempDir();
-
         StorePathSet references;
 
         Packages pkgs;
@@ -248,36 +247,13 @@ struct ProfileManifest
             }
         }
 
-        buildProfile(tempDir, std::move(pkgs));
+        auto profile = buildProfile(std::move(pkgs));
 
-        writeFile(tempDir / "manifest.json", toJSON(*store).dump());
+        profile->addFile(CanonPath("manifest.json"), toJSON(*store).dump());
 
         /* Add the symlink tree to the store. */
-        StringSink sink;
-        dumpPath(tempDir, sink);
-
-        auto narHash = hashString(HashAlgorithm::SHA256, sink.s);
-
-        auto info = ValidPathInfo::makeFromCA(
-            *store,
-            "profile",
-            FixedOutputInfo{
-                .method = FileIngestionMethod::NixArchive,
-                .hash = narHash,
-                .references =
-                    {
-                        .others = std::move(references),
-                        // profiles never refer to themselves
-                        .self = false,
-                    },
-            },
-            narHash);
-        info.narSize = sink.s.size();
-
-        StringSource source(sink.s);
-        store->addToStore(info, source);
-
-        return std::move(info.path);
+        return store->addToStore(
+            "profile", SourcePath{profile}, ContentAddressMethod::Raw::NixArchive, HashAlgorithm::SHA256, references);
     }
 
     static void printDiff(const ProfileManifest & prev, const ProfileManifest & cur, std::string_view indent)
@@ -759,8 +735,9 @@ struct CmdProfileUpgrade : virtual SourceExprCommand, MixProfileElementMatchers,
             assert(infop);
             auto & info = *infop;
 
+            /* Compare the URLs, which is what the manifest records. */
             if (info.flake.lockedRef.input.isLocked(getEvalState()->fetchSettings)
-                && element.source->lockedRef == info.flake.lockedRef)
+                && element.source->lockedRef.to_string() == info.flake.lockedRef.to_string())
                 continue;
 
             printInfo(
@@ -826,7 +803,7 @@ struct CmdProfileList : virtual EvalCommand, virtual StoreCommand, MixDefaultPro
                 auto & [name, element] = e;
                 if (i)
                     logger->cout("");
-                logger->cout(
+                logger->coutStyled(
                     "Name:               " ANSI_BOLD "%s" ANSI_NORMAL "%s",
                     name,
                     element.active ? "" : " " ANSI_RED "(inactive)" ANSI_NORMAL);
@@ -910,7 +887,7 @@ struct CmdProfileHistory : virtual StoreCommand, EvalCommand, MixDefaultProfile
                 logger->cout("");
             first = false;
 
-            logger->cout(
+            logger->coutStyled(
                 "Version %s%d" ANSI_NORMAL " (%s)%s:",
                 gen.number == curGen ? ANSI_GREEN : ANSI_BOLD,
                 gen.number,

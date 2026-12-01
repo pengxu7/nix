@@ -310,6 +310,7 @@ The examples above all used `-p` to get dependencies from Nixpkgs. You
 can also use a Nix expression to build your own dependencies. For
 example, the Python example could have been written as:
 
+
 ```python
 #! /usr/bin/env nix-shell
 #! nix-shell deps.nix -i python
@@ -324,7 +325,11 @@ with import <nixpkgs> {};
 runCommand "dummy" { buildInputs = [ python3 python3Packages.prettytable ]; } ""
 ```
 
+> **Note**
+>
+> Filenames in `nix-shell` shebangs are interpreted relative to the location of the script.
+
 The script's file name is passed as the first argument to the interpreter specified by the `-i` flag.
 
 Aside from the very first line, which is a directive to the operating system, the additional `#! nix-shell` lines do not need to be at the beginning of the file.
-This allows wrapping them in block comments for languages where `#` does not start a comment, such as ECMAScript, Erlang, PHP, or Ruby.
+This allows wrapping them in block comments for languages where `#` does not start a comment, such as ECMAScript, Erlang, or PHP.

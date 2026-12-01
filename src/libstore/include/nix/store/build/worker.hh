@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/util/types.hh"
+#include "nix/util/logging.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/build.hh"
 #include "nix/store/derived-path-map.hh"
@@ -23,7 +24,7 @@ struct DerivationTrampolineGoal;
 struct DerivationGoal;
 struct DerivationResolutionGoal;
 struct DerivationBuildingGoal;
-struct PathSubstitutionGoal;
+class PathSubstitutionGoal;
 class DrvOutputSubstitutionGoal;
 
 /**
@@ -362,8 +363,7 @@ public:
         bool respectTimeouts);
 
     /**
-     * Unregisters a running child process. Wakes at most a single goal that is
-     * awaiting on the corresponding build slot type (building or substitution).
+     * Unregisters a running child process.
      *
      * This overload requires `goal` to point to a fully constructed,
      * valid goal object, as it calls `goal->jobCategory()`.

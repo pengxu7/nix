@@ -4,12 +4,16 @@
 #include <string_view>
 
 #include "nix/util/types.hh"
+#include "nix/util/filename.hh"
 #include "nix/util/json-impls.hh"
 #include "nix/util/json-non-null.hh"
 
 namespace nix {
 
 struct Hash;
+
+MakeError(BadStorePath, Error);
+MakeError(BadStorePathName, BadStorePath);
 
 /**
  * Check whether a name is a valid store path name.
@@ -25,10 +29,13 @@ void checkName(std::string_view name);
  *
  * See store/store-path.html for more information on a
  * conceptual level.
+ *
+ * A store path's base name is always a valid `Filename`, which is what
+ * this wraps.
  */
 class StorePath
 {
-    std::string baseName;
+    Filename baseName;
 
 public:
 
@@ -37,7 +44,17 @@ public:
      */
     constexpr static size_t HashLen = 32; // i.e. 160 bits
 
-    constexpr static size_t MaxPathLen = 211;
+    /**
+     * @brief Maximum length of the name, i.e. everything after <hash part>-.
+     *
+     * It's chosen such that HashLen + MaxNameLen + 1 (dash) + len("/nix/store/") = 255
+     */
+    constexpr static size_t MaxNameLen = 211;
+
+    /**
+     * @brief Maximum length of the basename admitted by the constructor from a string.
+     */
+    constexpr static size_t MaxBasenameLen = HashLen + 1 + MaxNameLen;
 
     StorePath() = delete;
 
@@ -47,9 +64,40 @@ public:
     /** @throws BadStorePath */
     StorePath(const Hash & hash, std::string_view name);
 
-    std::string_view to_string() const noexcept
+    std::string_view to_string() const & noexcept
+    {
+        return baseName.str();
+    }
+
+    /**
+     * Unlike the other `to_string`, moves the name out, so that nothing
+     * can refer into a temporary.
+     *
+     * @see Filename::str which works the same way.
+     */
+    std::string to_string() && noexcept
+    {
+        return std::move(baseName).str();
+    }
+
+    /**
+     * The base name, as the name of the store object in the store
+     * directory.
+     */
+    const Filename & filename() const & noexcept
     {
         return baseName;
+    }
+
+    /**
+     * Unlike the other `filename`, moves the name out, so that nothing
+     * can refer into a temporary.
+     *
+     * @see Filename::str which works the same way.
+     */
+    Filename filename() && noexcept
+    {
+        return std::move(baseName);
     }
 
     bool operator==(const StorePath & other) const noexcept = default;
@@ -67,15 +115,15 @@ public:
 
     std::string_view name() const
     {
-        return std::string_view(baseName).substr(HashLen + 1);
+        return to_string().substr(HashLen + 1);
     }
 
     std::string_view hashPart() const
     {
-        return std::string_view(baseName).substr(0, HashLen);
+        return to_string().substr(0, HashLen);
     }
 
-    static StorePath dummy;
+    static const StorePath dummy;
 
     static StorePath random(std::string_view name);
 };
@@ -84,8 +132,7 @@ typedef std::set<StorePath> StorePathSet;
 typedef std::vector<StorePath> StorePaths;
 
 /**
- * The file extension of \ref nix::Derivation derivations when serialized
- * into store objects.
+ * The file extension of @ref nix::derivation::Derivation when serialized into store objects.
  */
 constexpr std::string_view drvExtension = ".drv";
 

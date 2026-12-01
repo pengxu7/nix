@@ -9,6 +9,7 @@
 #include "nix/fetchers/fetch-to-store.hh"
 #include "nix/util/url.hh"
 #include "nix/util/users.hh"
+#include "nix/util/logging.hh"
 #include "nix/store/pathlocks.hh"
 #include "nix/util/environment-variables.hh"
 
@@ -37,9 +38,21 @@ const InputSchemeMap & getAllInputSchemes()
     return inputSchemes();
 }
 
-Input Input::fromURL(const Settings & settings, const std::string & url, bool requireTree)
+std::optional<ParsedURL> getLocalRepoURL(const std::filesystem::path & path)
 {
-    return fromURL(settings, parseURL(url), requireTree);
+    for (auto & [_, inputScheme] : inputSchemes()) {
+        auto feature = inputScheme->experimentalFeature();
+        if (feature && !experimentalFeatureSettings.isEnabled(*feature))
+            continue;
+        if (auto url = inputScheme->localRepoURL(path))
+            return url;
+    }
+    return std::nullopt;
+}
+
+Input Input::fromURL(const std::string & url, bool requireTree)
+{
+    return fromURL(parseURL(url), requireTree);
 }
 
 static void fixupInput(Input & input)
@@ -51,10 +64,10 @@ static void fixupInput(Input & input)
     input.getLastModified();
 }
 
-Input Input::fromURL(const Settings & settings, const ParsedURL & url, bool requireTree)
+Input Input::fromURL(const ParsedURL & url, bool requireTree)
 {
     for (auto & [_, inputScheme] : inputSchemes()) {
-        auto res = inputScheme->inputFromURL(settings, url, requireTree);
+        auto res = inputScheme->inputFromURL(url, requireTree);
         if (res) {
             experimentalFeatureSettings.require(inputScheme->experimentalFeature());
             res->scheme = inputScheme;
@@ -72,7 +85,7 @@ Input Input::fromURL(const Settings & settings, const ParsedURL & url, bool requ
     throw Error("input '%s' is unsupported", url);
 }
 
-Input Input::fromAttrs(const Settings & settings, Attrs && attrs)
+Input Input::fromAttrs(Attrs && attrs)
 {
     auto schemeName = ({
         auto schemeNameOpt = maybeGetStrAttr(attrs, "type");
@@ -108,7 +121,7 @@ Input Input::fromAttrs(const Settings & settings, Attrs && attrs)
         if (name != "type" && name != "__final" && allowedAttrs.count(name) == 0)
             throw Error("input attribute '%s' not supported by scheme '%s'", name, schemeName);
 
-    auto res = inputScheme->inputFromAttrs(settings, attrs);
+    auto res = inputScheme->inputFromAttrs(attrs);
     if (!res)
         return raw();
     res->scheme = inputScheme;
@@ -179,7 +192,7 @@ Attrs Input::toAttrs() const
     return attrs;
 }
 
-bool Input::operator==(const Input & other) const noexcept
+bool Input::operator==(const Input & other) const
 {
     return attrs == other.attrs;
 }
@@ -510,9 +523,11 @@ void InputScheme::clone(
 
     Activity act(*logger, lvlTalkative, actUnknown, fmt("copying '%s' to %s...", input2.to_string(), PathFmt(destDir)));
 
-    RestoreSink sink(/*startFsync=*/false);
-    sink.dstPath = destDir;
-    copyRecursive(*accessor, CanonPath::root, sink, CanonPath::root);
+    /* This is used with an arbitrary user-given path (just `nix flake
+       clone` currently) and so we better follow any symlinks in its
+       parent directories. */
+    auto sink = RestoreSink::forPath(destDir, /*startFsync=*/false);
+    copyRecursive(*accessor, CanonPath::root, sink);
 }
 
 std::optional<ExperimentalFeature> InputScheme::experimentalFeature() const

@@ -2,6 +2,7 @@
 #include "nix/store/store-api.hh"
 #include "nix/util/nar-accessor.hh"
 #include "nix/main/common-args.hh"
+#include "nix/util/system-error.hh"
 #include <nlohmann/json.hpp>
 
 namespace nix {
@@ -70,14 +71,18 @@ struct MixLs : virtual Args, MixJSON
             if (st.type == SourceAccessor::Type::tDirectory && !showDirectory) {
                 auto names = accessor->readDirectory(curPath);
                 for (auto & [name, type] : names)
-                    showFile(curPath / name, relPath + "/" + name);
+                    showFile(curPath / name, relPath + "/" + name.str());
             } else
                 showFile(curPath, relPath);
         };
 
         auto st = accessor->lstat(path);
         doPath(
-            st, path, st.type == SourceAccessor::Type::tDirectory ? "." : path.baseName().value_or(""), showDirectory);
+            st,
+            path,
+            st.type == SourceAccessor::Type::tDirectory ? "."
+                                                        : path.baseName().transform(&FilenameView::str).value_or(""),
+            showDirectory);
     }
 
     void list(ref<SourceAccessor> accessor, CanonPath path)
@@ -150,9 +155,8 @@ struct CmdLsNar : Command, MixLs
 
     void run() override
     {
-        auto fd = openFileReadonly(narPath);
-        if (!fd)
-            throw NativeSysError("opening NAR file %s", PathFmt(narPath));
+        auto fd = valueOr(
+            openFileReadonly(narPath), NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening NAR file %s", PathFmt(narPath)));
         auto source = FdSource{fd.get()};
         list(makeLazyNarAccessor(parseNarListing(source), seekableGetNarBytes(fd.get())), CanonPath{path});
     }

@@ -50,10 +50,17 @@ TEST_F(nix_api_util_context, nix_setting_set)
     ASSERT_STREQ("new-value", setting_value.c_str());
 }
 
+TEST(nix_api_util, nix_set_err_msg_without_context)
+{
+    EXPECT_DEATH(
+        nix_set_err_msg(nullptr, NIX_ERR_UNKNOWN, "boom"),
+        "nix_set_err_msg called without context with error code -1 and error message boom\n");
+}
+
 TEST_F(nix_api_util_context, nix_err_msg)
 {
     // no error
-    EXPECT_THROW(nix_err_msg(nullptr, ctx, NULL), nix::Error);
+    EXPECT_DEATH(nix_err_msg(nullptr, ctx, NULL), "nix_set_err_msg called without context");
 
     // set error
     nix_set_err_msg(ctx, NIX_ERR_UNKNOWN, "unknown test error");
